@@ -1,0 +1,10 @@
+/// Pure Blood zero-allocation EditorConfig (v0.16+) sans-I/O parser, glob engine,
+/// multi-file cascade property resolver, and canonical writer over `[u8]` / `view str`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "editorconfig"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

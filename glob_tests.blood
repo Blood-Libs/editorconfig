@@ -1,0 +1,354 @@
+/// Comprehensive EditorConfig v0.16+ glob engine tests covering all upstream `ec4rs`
+/// and `editorconfig-core-test` constructs plus anti-ReDoS verification.
+namespace editorconfig
+
+test "glob_basic_and_anchoring" {
+    // Unanchored basename match
+    assert glob_matches("foo", "foo")
+    assert glob_matches("foo", "/foo")
+    assert glob_matches("foo", "./foo")
+    assert glob_matches("foo", "/bar/foo")
+    assert !glob_matches("foo", "/foobar")
+    assert !glob_matches("foo", "/barfoo")
+    assert glob_matches("foo,bar", "/foo,bar")
+    assert !glob_matches("foo,bar", "/foo")
+    assert !glob_matches("foo,bar", "/bar")
+
+    // Anchored path (contains `/`)
+    assert glob_matches("bar/foo", "/bar/foo")
+    assert glob_matches("bar/foo", "bar/foo")
+    assert glob_matches("bar/foo", "/bar//foo")
+    assert !glob_matches("bar/foo", "/bar/foo/baz")
+    assert !glob_matches("bar/foo", "/baz/bar/foo")
+
+    // Root `/*` vs `/**`
+    assert glob_matches("/*", "/foo.txt")
+    assert glob_matches("/*", "foo.txt")
+    assert !glob_matches("/*", "/bar/foo.txt")
+    assert !glob_matches("/*", "/bar/foo/baz.txt")
+
+    assert glob_matches("/**", "/foo.txt")
+    assert glob_matches("/**", "bar/foo/baz.txt")
+    assert glob_matches("/**", "/bar/foo.txt")
+}
+
+test "glob_star_and_doublestar" {
+    assert glob_matches("*", "/*")
+    assert glob_matches("*", "/a")
+    assert glob_matches("*.foo", "/a.foo")
+    assert glob_matches("*.foo", "/bar/abc.foo")
+    assert glob_matches("*.foo", "/.foo")
+    assert !glob_matches("*.foo", "/foo")
+
+    assert glob_matches("bar*.foo", "/bar.foo")
+    assert glob_matches("bar*.foo", "/barab.foo")
+    assert glob_matches("bar*.foo", "/baz/bara.foo")
+    assert !glob_matches("bar*.foo", "/bar/.foo")
+
+    assert glob_matches("**.foo", "/a.foo")
+    assert glob_matches("**.foo", "/a/a.foo")
+    assert glob_matches("**.foo", "/a/b.foo")
+    assert glob_matches("**.foo", "/.foo")
+
+    assert glob_matches("a**d", "/a/d")
+    assert glob_matches("a**d", "/a/bd")
+    assert glob_matches("a**d", "/a/bcd")
+    assert glob_matches("a**d", "/a/b/c/d")
+    assert glob_matches("a**d", "ad")
+    assert !glob_matches("a**d", "/bd")
+    assert !glob_matches("a**d", "/b/d")
+    assert !glob_matches("a**d", "/bcd")
+
+    // `**/tests/**` and `a/**/b` (0 or more directories)
+    assert glob_matches("**/tests/**", "tests/a.rs")
+    assert glob_matches("**/tests/**", "pkg/tests/a.rs")
+    assert glob_matches("**/tests/**", "a/b/tests/c/d.rs")
+    assert !glob_matches("**/tests/**", "mytests/a.rs")
+    assert !glob_matches("**/tests/**", "tests_old/a.rs")
+
+    assert glob_matches("a/**/b", "a/b")
+    assert glob_matches("a/**/b", "a/x/b")
+    assert glob_matches("a/**/b", "a/x/y/b")
+    assert !glob_matches("a/**/b", "ax/b")
+    assert !glob_matches("a/**/b", "ab")
+
+    // Wildcard before `/` (fixed beyond ec4rs 1.2.0 #27)
+    assert glob_matches("src/[a-m]*/*.rs", "src/alpha/main.rs")
+    assert glob_matches("src/[a-m]*/*.rs", "src/m/lib.rs")
+    assert !glob_matches("src/[a-m]*/*.rs", "src/zeta/main.rs")
+    assert !glob_matches("src/[a-m]*/*.rs", "src/alpha/sub/main.rs")
+}
+
+test "glob_question_mark_and_utf8" {
+    assert glob_matches("a?c", "abc")
+    assert glob_matches("a?c", "a_c")
+    assert glob_matches("a?c", "dir/aé" ) == false
+    assert glob_matches("a?c", "dir/aéc")
+    assert glob_matches("a?c", "a☃c")
+    assert glob_matches("a?c", "a🦉c")
+    assert !glob_matches("a?c", "a/c")
+    assert !glob_matches("a?c", "ac")
+    assert !glob_matches("a?c", "abbc")
+}
+
+test "glob_character_classes_ranges_negation_and_escapes" {
+    assert glob_matches("[a]", "/a")
+    assert !glob_matches("[a]", "/aa")
+    assert !glob_matches("[a]", "/b")
+    assert glob_matches("[a][b]", "/ab")
+    assert !glob_matches("[a][b]", "/ba")
+    assert glob_matches("[ab]", "/a")
+    assert glob_matches("[ab]", "/b")
+    assert !glob_matches("[ab]", "/ab")
+
+    // Negation including single-char `[!a]` (beyond ec4rs 1.2.0 #25!)
+    assert glob_matches("[!ab]", "/c")
+    assert !glob_matches("[!ab]", "/a")
+    assert !glob_matches("[!ab]", "/b")
+    assert !glob_matches("[!ab]", "/ab")
+    assert glob_matches("[!a]", "b")
+    assert !glob_matches("[!a]", "a")
+    assert !glob_matches("[!a]", "/")
+    assert glob_matches("[!0-9]", "x")
+    assert !glob_matches("[!0-9]", "5")
+
+    // Slash inside `[...]` invalidates charclass -> literal
+    assert glob_matches("a[b/]c", "/a[b/]c")
+    assert !glob_matches("a[b/]c", "/abc")
+    assert !glob_matches("a[b/]c", "/a/c")
+
+    // Ranges & edge hyphens
+    assert glob_matches("[a-c]", "/a")
+    assert glob_matches("[a-c]", "/b")
+    assert glob_matches("[a-c]", "/c")
+    assert !glob_matches("[a-c]", "/d")
+    assert glob_matches("[-]", "/-")
+    assert glob_matches("[-a]", "/-")
+    assert glob_matches("[-a]", "/a")
+    assert glob_matches("[a-]", "/-")
+    assert glob_matches("[a-]", "/a")
+
+    // Escapes and leading `]` inside `[...]`
+    assert glob_matches("[\\]a]", "/]")
+    assert glob_matches("[\\]a]", "/a")
+    assert glob_matches("[a\\-c]", "/a")
+    assert glob_matches("[a\\-c]", "/-")
+    assert glob_matches("[a\\-c]", "/c")
+    assert !glob_matches("[a\\-c]", "/b")
+    assert glob_matches("[[-\\]^]", "/[")
+    assert glob_matches("[[-\\]^]", "/]")
+    assert glob_matches("[[-\\]^]", "/^")
+    assert glob_matches("[]a]", "]")
+    assert glob_matches("[]a]", "a")
+    assert !glob_matches("[]a]", "b")
+    assert glob_matches("[!]a]", "b")
+    assert !glob_matches("[!]a]", "]")
+    assert !glob_matches("[!]a]", "a")
+    assert glob_matches("[]", "[]")
+    assert !glob_matches("[]", "a")
+}
+
+test "glob_brace_alternation_nested_empty_and_unmatched" {
+    // Non-alternation single/empty braces are literal
+    assert glob_matches("{}", "/{}")
+    assert !glob_matches("{}", "/")
+    assert glob_matches("{foo}", "/{foo}")
+    assert !glob_matches("{foo}", "/foo")
+    assert glob_matches("{foo}.bar", "/{foo}.bar")
+    assert !glob_matches("{foo}.bar", "/foo.bar")
+    assert glob_matches("{*}", "/{}")
+    assert glob_matches("{*}", "/{a}")
+    assert glob_matches("{*}", "/{ab}")
+
+    // Basic alternation & wildcards
+    assert glob_matches("{foo,bar}", "/foo")
+    assert glob_matches("{foo,bar}", "/bar")
+    assert !glob_matches("{foo,bar}", "/foo,bar")
+    assert !glob_matches("{foo,bar}", "/foobar")
+    assert glob_matches("{a,*}", "/a")
+    assert glob_matches("{a,*}", "/b")
+
+    // Fast-path extension brace list
+    assert glob_matches("*.{rs,blood,ts,tsx,js,mjs}", "packages/web/src/App.tsx")
+    assert glob_matches("*.{rs,blood,ts,tsx,js,mjs}", "main.blood")
+    assert !glob_matches("*.{rs,blood,ts,tsx,js,mjs}", "README.md")
+    assert !glob_matches("*.{rs,blood,ts,tsx,js,mjs}", "Makefile")
+
+    // Unmatched braces are literal
+    assert glob_matches("{.foo", "/{.foo")
+    assert !glob_matches("{.foo", "/.foo")
+    assert glob_matches("{},foo}", "/{},foo}")
+    assert glob_matches("{,a,{b}", "/{,a,{b}")
+
+    // Nested alternation & empty alternatives
+    assert glob_matches("{a{bc,cd},e}", "/abc")
+    assert glob_matches("{a{bc,cd},e}", "/acd")
+    assert glob_matches("{a{bc,cd},e}", "/e")
+    assert !glob_matches("{a{bc,cd},e}", "/cd")
+
+    assert glob_matches("a{b,,c}", "/a")
+    assert glob_matches("a{b,,c}", "/ab")
+    assert glob_matches("a{b,,c}", "/ac")
+
+    // Consecutive brace groups & slashes inside braces
+    assert glob_matches("{a,b}{1,2}.txt", "a2.txt")
+    assert glob_matches("{a,b}{1,2}.txt", "b1.txt")
+    assert !glob_matches("{a,b}{1,2}.txt", "c1.txt")
+    assert glob_matches("{src/a,lib/b}.rs", "src/a.rs")
+    assert glob_matches("{src/a,lib/b}.rs", "lib/b.rs")
+    assert !glob_matches("{src/a,lib/b}.rs", "other/src/a.rs")
+}
+
+test "glob_numeric_ranges_signed_reversed_and_leading_zeros" {
+    assert glob_matches("{1..3}", "2")
+    assert !glob_matches("{1..3}", "1..3")
+    assert !glob_matches("{1..3}", "{1..3}")
+
+    assert glob_matches("{8..11}", "/8")
+    assert glob_matches("{8..11}", "/9")
+    assert glob_matches("{8..11}", "/10")
+    assert glob_matches("{8..11}", "/11")
+    assert !glob_matches("{8..11}", "/12")
+    assert !glob_matches("{8..11}", "/1")
+    assert !glob_matches("{8..11}", "/01")
+    assert !glob_matches("{1..11}", "/01")
+
+    // Signed negative & reversed bounds
+    assert glob_matches("{-3..-1}", "/-3")
+    assert glob_matches("{-3..-1}", "/-2")
+    assert glob_matches("{-3..-1}", "/-1")
+    assert !glob_matches("{-3..-1}", "/0")
+    assert !glob_matches("{-3..-1}", "/1")
+
+    assert glob_matches("{2..-1}", "/2")
+    assert glob_matches("{2..-1}", "/1")
+    assert glob_matches("{2..-1}", "/0")
+    assert glob_matches("{2..-1}", "/-1")
+    assert !glob_matches("{2..-1}", "/-2")
+
+    assert glob_matches("{-5..10}-*.txt", "-5-delta.txt")
+    assert glob_matches("{-5..10}-*.txt", "0-zero.txt")
+    assert glob_matches("{-5..10}-*.txt", "10-max.txt")
+    assert !glob_matches("{-5..10}-*.txt", "-6-oob.txt")
+    assert !glob_matches("{-5..10}-*.txt", "11-oob.txt")
+
+    // Leading zeros `{01..12}` (matches zero-padded AND unpadded in range!)
+    assert glob_matches("{01..12}-*.sql", "01-init.sql")
+    assert glob_matches("{01..12}-*.sql", "09-users.sql")
+    assert glob_matches("{01..12}-*.sql", "10-indexes.sql")
+    assert glob_matches("{01..12}-*.sql", "12-views.sql")
+    assert glob_matches("{01..12}-*.sql", "5-legacy.sql")
+    assert !glob_matches("{01..12}-*.sql", "00-bad.sql")
+    assert !glob_matches("{01..12}-*.sql", "13-oob.sql")
+
+    // Backtracking digit length (`{1..12}0` against `"100"`)
+    assert glob_matches("{1..12}0", "100")
+    assert glob_matches("{1..12}0", "10")
+    assert !glob_matches("{1..12}0", "130")
+}
+
+test "glob_backslash_escapes" {
+    assert glob_matches("\\*.rs", "*.rs")
+    assert !glob_matches("\\*.rs", "main.rs")
+    assert glob_matches("a\\?b", "a?b")
+    assert !glob_matches("a\\?b", "axb")
+    assert glob_matches("\\{a,b\\}", "{a,b}")
+    assert !glob_matches("\\{a,b\\}", "a")
+    assert glob_matches("\\[abc\\]", "[abc]")
+    assert !glob_matches("\\[abc\\]", "a")
+    assert glob_matches("a\\\\b", "a\\b")
+}
+
+test "glob_anti_redos_memoization_and_step_limit" {
+    // Classic catastrophic backtracking patterns:
+    // 1. Suffix-rejected in O(1) via fast_bounds_may_match
+    let evil_pat: str = "**a**a**a**a**a**a**a**a**b"
+    let evil_path: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"
+    assert !glob_matches(evil_pat, evil_path)
+
+    // 2. Trailing `*` bypasses suffix rejection and exercises (pi, si) DP memoization
+    let evil_pat_dp: str = "**a**a**a**a**a**a**a**a**b*"
+    assert !glob_matches(evil_pat_dp, evil_path)
+
+    let evil_pat2: str = "*a*a*a*a*a*a*a*a*b*"
+    assert !glob_matches(evil_pat2, evil_path)
+
+    // Explicit tight step budget raises EcError.GlobComplexityLimit
+    let hit_limit: bool = false
+    let _ = glob_matches_checked(evil_pat_dp, evil_path, 32u64) catch {
+        EcError.GlobComplexityLimit { max_steps } => {
+            assert max_steps == 32u64
+            hit_limit = true
+            false
+        },
+        EcError.InvalidUtf8 { .. }
+        | EcError.InvalidLine { .. }
+        | EcError.EmptySection { .. }
+        | EcError.KeyTooLong { .. }
+        | EcError.ValueTooLong { .. }
+        | EcError.SectionTooLong { .. }
+        | EcError.GlobNestingTooDeep { .. }
+        | EcError.BufferTooSmall { .. } => {
+            assert false
+            false
+        },
+    }
+    assert hit_limit
+
+    // Compiled Glob API matches identically
+    let g: Glob = Glob.new("packages/*/src/*.{ts,tsx}")
+    assert g.matches("packages/web/src/App.tsx")
+    assert !g.matches("packages/web/test/App.tsx")
+}
+
+test "glob_nested_braces_with_wildcards_and_ranges" {
+    let pat: str = "**/{src,tests}/**/{01..05}-*.{rs,blood}"
+    assert glob_matches(pat, "src/01-init.rs")
+    assert glob_matches(pat, "crates/core/tests/unit/05-smoke.blood")
+    assert glob_matches(pat, "tests/3-mid.rs")
+    assert !glob_matches(pat, "src/06-too-high.rs")
+    assert !glob_matches(pat, "docs/01-init.rs")
+    assert !glob_matches(pat, "src/01-init.ts")
+}
+
+test "glob_unicode_filenames_and_charclasses" {
+    assert glob_matches("café/*.rs", "café/main.rs")
+    assert !glob_matches("café/*.rs", "cafe/main.rs")
+    assert glob_matches("[α-ω]*.txt", "βeta.txt")
+    assert glob_matches("[α-ω]*.txt", "ω.txt")
+    assert !glob_matches("[α-ω]*.txt", "alpha.txt")
+    assert glob_matches("módulo_?/*.blood", "módulo_🦉/core.blood")
+    assert !glob_matches("módulo_?/*.blood", "módulo_ab/core.blood")
+}
+
+test "glob_trailing_slash_unclosed_and_depth_limit" {
+    assert glob_matches("foo/", "foo/bar.txt")
+    assert !glob_matches("foo/", "foo/a/bar.txt")
+    assert !glob_matches("", "a.txt")
+    assert !glob_matches("*", "")
+    assert glob_matches("[abc", "[abc")
+    assert !glob_matches("[abc", "a")
+
+    // Exceeding MAX_GLOB_BRACE_DEPTH (16) fails with GlobNestingTooDeep
+    let deep: str = "{a,{a,{a,{a,{a,{a,{a,{a,{a,{a,{a,{a,{a,{a,{a,{a,{a,b}x}x}x}x}x}x}x}x}x}x}x}x}x}x}x}x}x"
+    let hit_depth: bool = false
+    let _ = glob_matches_checked(deep, "axxxxxxxxxxxxxxxxx", DEFAULT_MAX_GLOB_STEPS) catch {
+        EcError.GlobNestingTooDeep { max_depth } => {
+            assert max_depth == MAX_GLOB_BRACE_DEPTH
+            hit_depth = true
+            false
+        },
+        EcError.InvalidUtf8 { .. }
+        | EcError.InvalidLine { .. }
+        | EcError.EmptySection { .. }
+        | EcError.KeyTooLong { .. }
+        | EcError.ValueTooLong { .. }
+        | EcError.SectionTooLong { .. }
+        | EcError.GlobComplexityLimit { .. }
+        | EcError.BufferTooSmall { .. } => {
+            assert false
+            false
+        },
+    }
+    assert hit_depth
+}

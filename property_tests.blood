@@ -1,0 +1,258 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `EcLineIter`, `EcSectionIter`,
+/// `glob_matches`, `resolve_in_single_config`, and `index_sections_into` / `apply_indexed_sections`,
+/// plus `std.Tape` property round-trip tests and arbitrary-byte zero-trap fuzzing.
+namespace editorconfig
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_stream_and_resolve(cfg: [u8], path1: [u8], path2: [u8]) -> u64 fails { EcError } {
+    // 1. EcLineIter pass
+    let lit: EcLineIter = EcLineIter.new()
+    let line_acc: u64 = 0u64
+    loop {
+        let .Some(ev) = lit.next(cfg)? else { break }
+        match ev {
+            .Section { header, line } => line_acc = (line_acc * 31u64) ^ header.len() ^ line,
+            .Pair { key, value, line } => line_acc = (line_acc * 31u64) ^ key.len() ^ value.len() ^ line,
+            .Nothing { line } => line_acc = line_acc ^ line,
+            .Ignored { span } => line_acc = line_acc ^ span.len(),
+        }
+    }
+
+    // 2. EcSectionIter + EcPairIter pass
+    let sit: EcSectionIter = EcSectionIter.new(cfg)?
+    let sec_acc: u64 = if sit.is_root { 1u64 } else { 0u64 }
+    loop {
+        let .Some(sec) = sit.next(cfg)? else { break }
+        sec_acc = (sec_acc * 131u64) ^ sec.header.len() ^ sec.index
+        let pit: EcPairIter = sec.pairs(ParseOptions.spec())
+        loop {
+            let .Some(pr) = pit.next(cfg)? else { break }
+            sec_acc = (sec_acc * 17u64) ^ pr.key.len() ^ pr.value.len()
+        }
+    }
+
+    // 3. Direct resolve_in_single_config (0 heap allocs!)
+    let p1: StandardProps = resolve_in_single_config(cfg, path1)?
+    let p2: StandardProps = resolve_in_single_config(cfg, path2)?
+
+    // 4. Pre-indexed batch sections on stack (0 heap allocs!)
+    let idx_buf: [IndexedSection; 32] = [IndexedSection.empty(); 32]
+    let (is_root, count): (bool, u64) = index_sections_into(cfg, ParseOptions.spec(), mut idx_buf)?
+    let bp1: StandardProps = StandardProps.new()
+    apply_indexed_sections(cfg, idx_buf[0u64..count], path1, mut bp1)?
+    bp1.apply_fallbacks()
+    let bp2: StandardProps = StandardProps.new()
+    apply_indexed_sections(cfg, idx_buf[0u64..count], path2, mut bp2)?
+    bp2.apply_fallbacks()
+
+    let eq_mask: u64 = if p1 == bp1 && p2 == bp2 && is_root { 0xCAFEu64 } else { 0u64 }
+    line_acc ^ sec_acc ^ eq_mask ^ count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_glob_suite() -> u64 {
+    let hits: u64 = 0u64
+    if glob_matches("*", "src/main.rs") { hits += 1u64 }
+    if glob_matches("*.rs", "src/main.rs") { hits += 2u64 }
+    if glob_matches("*.{rs,blood,ts,tsx,js,mjs}", "packages/web/App.tsx") { hits += 4u64 }
+    if glob_matches("Makefile", "crates/core/Makefile") { hits += 8u64 }
+    if glob_matches("**/tests/**", "packages/web/tests/unit/a.spec.ts") { hits += 16u64 }
+    if glob_matches("src/[a-m]*/*.rs", "src/alpha/mod.rs") { hits += 32u64 }
+    if glob_matches("{01..12}-*.sql", "07-schema.sql") { hits += 64u64 }
+    if glob_matches("{-5..10}-*.txt", "-3-neg.txt") { hits += 128u64 }
+    if glob_matches("{a{bc,cd},e}[0-9]?", "acd7x") { hits += 256u64 }
+    if !glob_matches("**a**a**a**a**a**a**b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac") { hits += 512u64 }
+    hits
+}
+
+test "budget_zero_alloc_line_section_resolve_and_indexed" {
+    let cfg: str = "root = true\n# global\n[*]\nindent_style = space\nindent_size = 4\nend_of_line = lf\ncharset = utf-8\n[*.{ts,tsx,json}]\nindent_size = 2\n[**/tests/**]\nmax_line_length = off\n[Makefile]\nindent_style = tab\nindent_size = tab\ntab_width = 8\n[{01..12}-*.sql]\nindent_size = 2\n"
+    let score: u64 = zero_alloc_stream_and_resolve(cfg, "packages/web/tests/App.tsx", "db/05-init.sql")?
+    assert score != 0u64
+}
+
+test "budget_zero_alloc_glob_matches_all_constructs" {
+    let hits: u64 = zero_alloc_glob_suite()
+    assert hits == 1023u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Tests & Zero-Trap Fuzzing
+// ---------------------------------------------------------------------------
+
+priv fn pick_pattern(mut t: std.Tape) -> str {
+    let pats: [str; 12] = [
+        "*",
+        "*.rs",
+        "*.{rs,blood,ts,tsx}",
+        "Makefile",
+        "**/tests/**",
+        "src/*.rs",
+        "docs/**",
+        "src/[a-m]*_pkg/*.rs",
+        "{1..12}-*.sql",
+        "{-5..10}-*.txt",
+        "a{b,,c}.md",
+        "config/?.toml",
+    ]
+    pats[t.pick(12u64)].clone()
+}
+
+priv fn pick_path(mut t: std.Tape) -> str {
+    let paths: [str; 14] = [
+        "main.rs",
+        "lib.blood",
+        "packages/web/App.tsx",
+        "crates/core/Makefile",
+        "packages/web/tests/unit/a.ts",
+        "src/lib.rs",
+        "docs/guide/intro.md",
+        "src/alpha_pkg/mod.rs",
+        "7-init.sql",
+        "-2-note.txt",
+        "ab.md",
+        "a.md",
+        "config/x.toml",
+        "README.txt",
+    ]
+    paths[t.pick(14u64)].clone()
+}
+
+test "prop_writer_parser_resolver_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let w: EditorConfigWriter = EditorConfigWriter.new()
+        let is_root: bool = t.pick(2u64) == 1u64
+        w.root(is_root)
+
+        let nsec: u64 = 1u64 + t.pick(4u64)
+        let s: u64 = 0u64
+        while s < nsec {
+            w.section(pick_pattern(mut t))
+            let style_pick: u64 = t.pick(3u64)
+            if style_pick == 0u64 {
+                w.indent_style(.Space)
+                w.indent_size(.Spaces { width: (2u64 + t.pick(3u64) * 2u64).to_u32() })
+            } else if style_pick == 1u64 {
+                w.indent_style(.Tab)
+                w.tab_width((4u64 + t.pick(2u64) * 4u64).to_u32())
+            } else {
+                w.unset("indent_size")
+            }
+            let eol_pick: u64 = t.pick(3u64)
+            if eol_pick == 0u64 { w.end_of_line(.Lf) }
+            else if eol_pick == 1u64 { w.end_of_line(.CrLf) }
+            else { w.end_of_line(.Cr) }
+
+            let mll_pick: u64 = t.pick(3u64)
+            if mll_pick == 0u64 { w.max_line_length(.Off) }
+            else if mll_pick == 1u64 { w.max_line_length(.Columns { count: (80u64 + t.pick(41u64)).to_u32() }) }
+            else { w.unset("max_line_length") }
+
+            s += 1u64
+        }
+
+        let text: str = w.finish()
+        let doc: EcDocument = parse_with(text, ParseOptions.ec4rs())?
+        assert doc.is_root == is_root
+        assert doc.sections.len() == nsec
+
+        let rewritten: str = write_document(doc)
+        let test_path: str = pick_path(mut t)
+        let p1: StandardProps = resolve_in_single_config(text, test_path)?
+        let p2: StandardProps = resolve_in_single_config(rewritten, test_path)?
+        assert p1 == p2
+    }
+}
+
+test "prop_glob_compiled_equals_zero_alloc_matcher" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let pat: str = pick_pattern(mut t)
+        let path: str = pick_path(mut t)
+        let g: Glob = Glob.new(pat)
+        assert g.matches(path) == glob_matches(pat, path)
+    }
+}
+
+priv fn draw_fuzz_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let alphabet: [u8; 32] = [
+        0x5Bu8, 0x5Du8, 0x7Bu8, 0x7Du8, 0x2Au8, 0x3Fu8, 0x2Fu8, 0x5Cu8,
+        0x2Cu8, 0x2Eu8, 0x2Du8, 0x21u8, 0x3Du8, 0x23u8, 0x3Bu8, 0x0Au8,
+        0x0Du8, 0x20u8, 0x09u8, 0x30u8, 0x31u8, 0x39u8, 0x61u8, 0x62u8,
+        0x72u8, 0x73u8, 0x74u8, 0xEFu8, 0xBBu8, 0xBFu8, 0xC3u8, 0xA9u8,
+    ]
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = if t.pick(8u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            alphabet[t.pick(32u64)]
+        }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+test "fuzz_zero_traps_arbitrary_bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let runs: u64 = 0u64
+    for _ in 0u64..20u64 {
+        let buf: Vec<u8> = draw_fuzz_bytes(mut t, 96u64)
+        let pat: Vec<u8> = draw_fuzz_bytes(mut t, 28u64)
+        let path: Vec<u8> = draw_fuzz_bytes(mut t, 28u64)
+
+        // None of these may EVER trap on arbitrary bytes!
+        let _ = glob_matches(pat, path)
+        let _ = resolve_in_single_config(buf, path) catch {
+            EcError.InvalidUtf8 { .. }
+            | EcError.InvalidLine { .. }
+            | EcError.EmptySection { .. }
+            | EcError.KeyTooLong { .. }
+            | EcError.ValueTooLong { .. }
+            | EcError.SectionTooLong { .. }
+            | EcError.GlobComplexityLimit { .. }
+            | EcError.GlobNestingTooDeep { .. }
+            | EcError.BufferTooSmall { .. } => StandardProps.new(),
+        }
+        let _ = parse_bytes(buf) catch {
+            EcError.InvalidUtf8 { .. }
+            | EcError.InvalidLine { .. }
+            | EcError.EmptySection { .. }
+            | EcError.KeyTooLong { .. }
+            | EcError.ValueTooLong { .. }
+            | EcError.SectionTooLong { .. }
+            | EcError.GlobComplexityLimit { .. }
+            | EcError.GlobNestingTooDeep { .. }
+            | EcError.BufferTooSmall { .. } => EcDocument.new(false),
+        }
+
+        let lit: EcLineIter = EcLineIter.new()
+        loop {
+            let next_ev: Option<EcLine> = lit.next(buf) catch {
+                EcError.InvalidUtf8 { .. }
+                | EcError.InvalidLine { .. }
+                | EcError.EmptySection { .. }
+                | EcError.KeyTooLong { .. }
+                | EcError.ValueTooLong { .. }
+                | EcError.SectionTooLong { .. }
+                | EcError.GlobComplexityLimit { .. }
+                | EcError.GlobNestingTooDeep { .. }
+                | EcError.BufferTooSmall { .. } => .None,
+            }
+            if next_ev.is_none() {
+                break
+            }
+        }
+        runs += 1u64
+    }
+    assert runs == 20u64
+}

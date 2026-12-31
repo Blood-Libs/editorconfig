@@ -1,0 +1,592 @@
+/// Zero-allocation `.editorconfig` streaming line & section parsers (`EcLineIter`,
+/// `EcSectionIter`, `EcPairIter`) plus owned DOM parser (`EcDocument`, `EcSection`, `EcPair`).
+///
+/// Conforms to the EditorConfig File Format Specification v0.16+ and `ec4rs 1.2.0`:
+/// - UTF-8 BOM (`0xEF 0xBB 0xBF`) stripping on line 1.
+/// - `#` and `;` comments only at start of line after whitespace (never inside `key = value`),
+///   with optional trailing comments after a section header's closing `]`.
+/// - Section headers `[glob_pattern]` preserving inner `[...]` and escaped `\]`.
+/// - Preamble `root = true` / `root = false` (case-insensitive; last valid value wins).
+/// - `key = value` pairs with whitespace trimming and configurable spec length limits (50 / 255).
+namespace editorconfig
+
+// ---------------------------------------------------------------------------
+// Zero-allocation line events & streaming cursor (`EcLineIter`)
+// ---------------------------------------------------------------------------
+
+/// A single parsed `.editorconfig` line event (zero-allocation byte ranges).
+@derive(Copy, Eq, Show)
+pub enum EcLine {
+    /// Blank line or `#` / `;` comment line.
+    Nothing { pub line: u64 }
+    /// Section header `[pattern]` where `header` covers the inner `pattern` slice.
+    Section { pub header: Range, pub line: u64 }
+    /// Property `key = value` pair where `key` and `value` are trimmed byte ranges.
+    Pair { pub key: Range, pub value: Range, pub line: u64 }
+    /// Unrecognized or oversized line (emitted only when ignoring invalid lines is off is handled via `fail`).
+    Ignored { pub span: Span }
+}
+
+/// Zero-allocation `@derive(Copy)` streaming line iterator over a `.editorconfig` byte buffer.
+///
+/// Does not hold a slice reference so it remains `Copy` and borrows `data` on each `next(data)` call
+/// (or use `EcLineIter.new()` + `next(data)` for `@budget(max_heap_allocs: 0)` pipelines).
+@derive(Copy, Eq, Show)
+pub struct EcLineIter {
+    pub pos: u64
+    pub line_no: u64
+    pub opts: ParseOptions
+}
+
+/// Create a new [[EcLineIter]] with default EditorConfig spec options.
+@inline
+pub fn EcLineIter.new() -> EcLineIter {
+    EcLineIter { pos: 0u64, line_no: 0u64, opts: ParseOptions.spec() }
+}
+
+/// Create a new [[EcLineIter]] with custom [[ParseOptions]].
+@inline
+pub fn EcLineIter.with_options(opts: ParseOptions) -> EcLineIter {
+    EcLineIter { pos: 0u64, line_no: 0u64, opts: opts }
+}
+
+/// Return `true` if `b` is an EditorConfig comment introducer (`'#'` or `';'`).
+@inline(always)
+priv fn is_comment_byte(b: u8) -> bool {
+    b == 0x23u8 || b == 0x3Bu8
+}
+
+/// Scan one physical line starting at `pos`, returning `(content_end, next_pos)`.
+/// Strips trailing `\r\n` or `\n`.
+@inline
+priv fn scan_line_bounds(data: [u8], pos: u64) -> (u64, u64) {
+    let n: u64 = data.len()
+    let p: u64 = pos
+    while p < n && data[p] != 0x0Au8 {
+        p += 1u64
+    }
+    let content_end: u64 = if p > pos && data[p - 1u64] == 0x0Du8 {
+        p - 1u64
+    } else {
+        p
+    }
+    let next_pos: u64 = if p < n { p + 1u64 } else { n }
+    (content_end, next_pos)
+}
+
+/// Parse a single line slice `data[start..end)` according to `opts`.
+pub fn parse_line_range(
+    data: [u8],
+    start: u64,
+    end: u64,
+    line_no: u64,
+    opts: ParseOptions,
+) -> EcLine fails { EcError } {
+    // Strip UTF-8 BOM on line 1 when enabled.
+    let s: u64 = start
+    if opts.strip_bom && line_no == 1u64 && end >= s + 3u64 {
+        if data[s] == 0xEFu8 && data[s + 1u64] == 0xBBu8 && data[s + 2u64] == 0xBFu8 {
+            s += 3u64
+        }
+    }
+
+    // Trim leading whitespace.
+    let a: u64 = s
+    while a < end && is_ascii_ws(data[a]) {
+        a += 1u64
+    }
+    if a >= end {
+        return .Nothing { line: line_no }
+    }
+    // Line-leading `#` or `;` comment.
+    if is_comment_byte(data[a]) {
+        return .Nothing { line: line_no }
+    }
+
+    // Section header candidate (starts with `[`).
+    if data[a] == 0x5Bu8 {
+        let work_end: u64 = end
+        // Trim trailing whitespace first.
+        while work_end > a && is_ascii_ws(data[work_end - 1u64]) {
+            work_end -= 1u64
+        }
+
+        // Optional trailing comment after closing `]` (ec4rs extension: `[foo] # comment`).
+        if opts.section_trailing_comments {
+            let last_close: u64 = 0u64
+            let has_close: bool = false
+            let k: u64 = work_end
+            while k > a {
+                k -= 1u64
+                if data[k] == 0x5Du8 {
+                    last_close = k
+                    has_close = true
+                    break
+                }
+            }
+            if has_close {
+                // Scan forward after `last_close` for an unescaped `#` or `;` comment.
+                let cpos: u64 = last_close + 1u64
+                while cpos < work_end && is_ascii_ws(data[cpos]) {
+                    cpos += 1u64
+                }
+                if cpos < work_end && is_comment_byte(data[cpos]) {
+                    work_end = last_close + 1u64
+                }
+            }
+        }
+
+        if work_end > a + 1u64 && data[work_end - 1u64] == 0x5Du8 {
+            // Ensure the closing `]` is not escaped by an odd run of backslashes?
+            // Note: in EditorConfig spec & ec4rs, `[foo\]` has escaped `]` inside or is section `foo\`.
+            //Wait: `[[foo]]` -> `[foo]`, `[a\]b]` -> `a\]b`, `[]` -> empty section!
+            let inner: Range = Range.new(a + 1u64, work_end - 1u64)
+            if inner.is_empty() {
+                if opts.ignore_invalid_lines {
+                    return .Ignored { span: Span.new(start, end, line_no) }
+                }
+                fail EcError.EmptySection { line: line_no, offset: a }
+            }
+            if opts.max_section_len > 0u64 && inner.len() > opts.max_section_len {
+                if opts.ignore_oversized {
+                    return .Ignored { span: Span.new(start, end, line_no) }
+                }
+                fail EcError.SectionTooLong { line: line_no, len: inner.len(), limit: opts.max_section_len }
+            }
+            return .Section { header: inner, line: line_no }
+        }
+        // Starts with `[` and has no matching closing `]` — could still be `invalid` (or check `=`? No, spec treats unclosed `[` without `]` as invalid section!).
+        if opts.ignore_invalid_lines {
+            return .Ignored { span: Span.new(start, end, line_no) }
+        }
+        fail EcError.InvalidLine { line: line_no, offset: a }
+    }
+
+    // Trim trailing whitespace for `key = value` lines.
+    let b: u64 = end
+    while b > a && is_ascii_ws(data[b - 1u64]) {
+        b -= 1u64
+    }
+
+    // Find first `=` (`0x3D`).
+    let eq_pos: u64 = a
+    let found_eq: bool = false
+    while eq_pos < b {
+        if data[eq_pos] == 0x3Du8 {
+            found_eq = true
+            break
+        }
+        eq_pos += 1u64
+    }
+    if !found_eq {
+        if opts.ignore_invalid_lines {
+            return .Ignored { span: Span.new(start, end, line_no) }
+        }
+        fail EcError.InvalidLine { line: line_no, offset: a }
+    }
+
+    let key: Range = trim_range(data, a, eq_pos)
+    let val: Range = trim_range(data, eq_pos + 1u64, b)
+
+    if key.is_empty() {
+        if opts.ignore_invalid_lines {
+            return .Ignored { span: Span.new(start, end, line_no) }
+        }
+        fail EcError.InvalidLine { line: line_no, offset: a }
+    }
+
+    if val.is_empty() && !opts.allow_empty_values {
+        if opts.ignore_invalid_lines {
+            return .Ignored { span: Span.new(start, end, line_no) }
+        }
+        fail EcError.InvalidLine { line: line_no, offset: eq_pos }
+    }
+
+    if opts.max_key_len > 0u64 && key.len() > opts.max_key_len {
+        if opts.ignore_oversized {
+            return .Ignored { span: Span.new(start, end, line_no) }
+        }
+        fail EcError.KeyTooLong { line: line_no, len: key.len(), limit: opts.max_key_len }
+    }
+
+    if opts.max_value_len > 0u64 && val.len() > opts.max_value_len {
+        if opts.ignore_oversized {
+            return .Ignored { span: Span.new(start, end, line_no) }
+        }
+        fail EcError.ValueTooLong { line: line_no, len: val.len(), limit: opts.max_value_len }
+    }
+
+    .Pair { key: key, value: val, line: line_no }
+}
+
+/// Advance the [[EcLineIter]] by one physical line in `data`.
+/// Returns `.None` at EOF.
+pub fn EcLineIter.next(mut it: EcLineIter, data: [u8]) -> Option<EcLine> fails { EcError } {
+    let n: u64 = data.len()
+    if it.pos >= n {
+        return .None
+    }
+    let start: u64 = it.pos
+    let (content_end, next_pos): (u64, u64) = scan_line_bounds(data, start)
+    it.pos = next_pos
+    it.line_no += 1u64
+    let parsed: EcLine = parse_line_range(data, start, content_end, it.line_no, it.opts)?
+    .Some(parsed)
+}
+
+/// Check if a preamble `root = ...` value represents `true` or `false` (case-insensitive).
+@inline
+pub fn parse_root_bool(value: [u8]) -> Option<bool> {
+    if eq_ignore_ascii_case(value, "true") {
+        .Some(true)
+    } else if eq_ignore_ascii_case(value, "false") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation section & pair streaming iterators (`EcSectionIter`, `EcPairIter`)
+// ---------------------------------------------------------------------------
+
+/// A borrowed zero-allocation section slice within an `.editorconfig` byte buffer.
+@derive(Copy, Eq, Show)
+pub struct EcSectionSlice {
+    /// Byte range of the raw glob pattern inside `[...]`.
+    pub header: Range
+    /// Byte range of the lines belonging to this section (after the header line up to next section or EOF).
+    pub body: Range
+    /// 1-based line number of the section header `[...]`.
+    pub header_line: u64
+    /// 0-based index of this section in the file.
+    pub index: u64
+}
+
+/// Zero-allocation `@derive(Copy)` streaming pair iterator over an [[EcSectionSlice]]'s body.
+@derive(Copy, Eq, Show)
+pub struct EcPairIter {
+    pub pos: u64
+    pub end: u64
+    pub line_no: u64
+    pub opts: ParseOptions
+}
+
+/// Create a pair iterator over `sec`'s body using `opts`.
+@inline
+pub fn EcSectionSlice.pairs(sec: EcSectionSlice, opts: ParseOptions) -> EcPairIter {
+    EcPairIter {
+        pos: sec.body.start,
+        end: sec.body.end,
+        line_no: sec.header_line,
+        opts: opts,
+    }
+}
+
+/// A borrowed `key = value` pair emitted by [[EcPairIter]].
+@derive(Copy, Eq, Show)
+pub struct EcPairSlice {
+    pub key: Range
+    pub value: Range
+    pub line: u64
+}
+
+/// Advance [[EcPairIter]] to the next `key = value` pair in the section body.
+pub fn EcPairIter.next(mut it: EcPairIter, data: [u8]) -> Option<EcPairSlice> fails { EcError } {
+    let limit: u64 = if it.end <= data.len() { it.end } else { data.len() }
+    while it.pos < limit {
+        let start: u64 = it.pos
+        let p: u64 = start
+        while p < limit && data[p] != 0x0Au8 {
+            p += 1u64
+        }
+        let content_end: u64 = if p > start && data[p - 1u64] == 0x0Du8 {
+            p - 1u64
+        } else {
+            p
+        }
+        it.pos = if p < limit { p + 1u64 } else { limit }
+        it.line_no += 1u64
+        let ev: EcLine = parse_line_range(data, start, content_end, it.line_no, it.opts)?
+        match ev {
+            .Pair { key, value, line } => return .Some(EcPairSlice { key: key, value: value, line: line }),
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// Zero-allocation `@derive(Copy)` streaming section iterator over a `.editorconfig` buffer.
+///
+/// Constructing via `EcSectionIter.open(data, opts)` eagerly parses the preamble and sets `is_root`.
+@derive(Copy, Eq, Show)
+pub struct EcSectionIter {
+    /// Whether `root = true` was set in the preamble (last valid `root` wins).
+    pub is_root: bool
+    priv has_pending: bool
+    priv opts_flags: u8
+    priv max_key_len: u32
+    priv max_value_len: u32
+    priv max_section_len: u32
+    priv pending_header: Range
+    priv pending_line: u32
+    priv pos: u64
+    priv line_no: u32
+    priv section_index: u32
+}
+
+@inline
+priv fn pack_opts_flags(opts: ParseOptions) -> u8 {
+    let f: u8 = 0u8
+    if opts.ignore_invalid_lines { f = f | 1u8 }
+    if opts.ignore_oversized { f = f | 2u8 }
+    if opts.allow_empty_values { f = f | 4u8 }
+    if opts.section_trailing_comments { f = f | 8u8 }
+    if opts.strip_bom { f = f | 16u8 }
+    f
+}
+
+@inline
+priv fn clamp_u32_cap(v: u64) -> u32 {
+    if v > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { v.to_u32() }
+}
+
+/// Recover the [[ParseOptions]] configured on this [[EcSectionIter]].
+@inline
+pub fn EcSectionIter.options(sit: EcSectionIter) -> ParseOptions {
+    ParseOptions {
+        max_key_len: sit.max_key_len.to_u64(),
+        max_value_len: sit.max_value_len.to_u64(),
+        max_section_len: sit.max_section_len.to_u64(),
+        ignore_invalid_lines: (sit.opts_flags & 1u8) != 0u8,
+        ignore_oversized: (sit.opts_flags & 2u8) != 0u8,
+        allow_empty_values: (sit.opts_flags & 4u8) != 0u8,
+        section_trailing_comments: (sit.opts_flags & 8u8) != 0u8,
+        strip_bom: (sit.opts_flags & 16u8) != 0u8,
+    }
+}
+
+/// Open a zero-allocation [[EcSectionIter]], eagerly scanning the preamble for `root = true/false`.
+pub fn EcSectionIter.open(data: [u8], opts: ParseOptions) -> EcSectionIter fails { EcError } {
+    let it: EcLineIter = EcLineIter.with_options(opts)
+    let is_root: bool = false
+    let flags: u8 = pack_opts_flags(opts)
+    let mk: u32 = clamp_u32_cap(opts.max_key_len)
+    let mv: u32 = clamp_u32_cap(opts.max_value_len)
+    let ms: u32 = clamp_u32_cap(opts.max_section_len)
+    loop {
+        let .Some(ev) = it.next(data)? else {
+            return EcSectionIter {
+                is_root: is_root,
+                has_pending: false,
+                opts_flags: flags,
+                max_key_len: mk,
+                max_value_len: mv,
+                max_section_len: ms,
+                pending_header: Range.empty(it.pos),
+                pending_line: clamp_u32_cap(it.line_no),
+                pos: it.pos,
+                line_no: clamp_u32_cap(it.line_no),
+                section_index: 0u32,
+            }
+        }
+        match ev {
+            .Section { header, line } => {
+                return EcSectionIter {
+                    is_root: is_root,
+                    has_pending: true,
+                    opts_flags: flags,
+                    max_key_len: mk,
+                    max_value_len: mv,
+                    max_section_len: ms,
+                    pending_header: header,
+                    pending_line: clamp_u32_cap(line),
+                    pos: it.pos,
+                    line_no: clamp_u32_cap(it.line_no),
+                    section_index: 0u32,
+                }
+            },
+            .Pair { key, value, .. } => {
+                if eq_ignore_ascii_case(key.slice(data), "root") {
+                    if parse_root_bool(value.slice(data)) is .Some(b) {
+                        is_root = b
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Open a zero-allocation [[EcSectionIter]] using `ParseOptions.spec()`.
+@inline
+pub fn EcSectionIter.new(data: [u8]) -> EcSectionIter fails { EcError } {
+    EcSectionIter.open(data, ParseOptions.spec())?
+}
+
+/// Yield the next [[EcSectionSlice]] (with its body byte range ready for [[EcSectionSlice.pairs]]).
+pub fn EcSectionIter.next(mut sit: EcSectionIter, data: [u8]) -> Option<EcSectionSlice> fails { EcError } {
+    if !sit.has_pending {
+        return .None
+    }
+    let header: Range = sit.pending_header
+    let header_line: u64 = sit.pending_line.to_u64()
+    let body_start: u64 = sit.pos
+    let sec_idx: u64 = sit.section_index.to_u64()
+    sit.section_index += 1u32
+    let opts: ParseOptions = sit.options()
+
+    let n: u64 = data.len()
+    loop {
+        if sit.pos >= n {
+            sit.has_pending = false
+            return .Some(EcSectionSlice {
+                header: header,
+                body: Range.new(body_start, n),
+                header_line: header_line,
+                index: sec_idx,
+            })
+        }
+        let line_start: u64 = sit.pos
+        let (content_end, next_pos): (u64, u64) = scan_line_bounds(data, line_start)
+        sit.pos = next_pos
+        sit.line_no += 1u32
+        let ev: EcLine = parse_line_range(data, line_start, content_end, sit.line_no.to_u64(), opts)?
+        match ev {
+            .Section { header: next_hdr, line: next_line } => {
+                sit.pending_header = next_hdr
+                sit.pending_line = clamp_u32_cap(next_line)
+                sit.has_pending = true
+                return .Some(EcSectionSlice {
+                    header: header,
+                    body: Range.new(body_start, line_start),
+                    header_line: header_line,
+                    index: sec_idx,
+                })
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Fast preamble-only `root = true` check with 0 heap allocations.
+pub fn is_root_config(data: [u8], opts: ParseOptions) -> bool fails { EcError } {
+    let sit: EcSectionIter = EcSectionIter.open(data, opts)?
+    sit.is_root
+}
+
+// ---------------------------------------------------------------------------
+// Owned AST / DOM representation (`EcPair`, `EcSection`, `EcDocument`)
+// ---------------------------------------------------------------------------
+
+/// An owned `key = value` entry preserving the original key and value casing.
+@derive(Eq, Show)
+pub struct EcPair {
+    pub key: str
+    pub value: str
+    pub line: u64
+}
+
+/// An owned `.editorconfig` section with glob pattern header and ordered key-value pairs.
+@derive(Eq, Show)
+pub struct EcSection {
+    pub pattern: str
+    pub header_line: u64
+    pub pairs: Vec<EcPair>
+}
+
+/// An owned parsed `.editorconfig` document (preamble + ordered sections).
+@derive(Eq, Show)
+pub struct EcDocument {
+    pub is_root: bool
+    pub has_root_directive: bool
+    pub preamble: Vec<EcPair>
+    pub sections: Vec<EcSection>
+}
+
+/// Construct an empty [[EcDocument]].
+pub fn EcDocument.new(is_root: bool) -> EcDocument {
+    EcDocument {
+        is_root: is_root,
+        has_root_directive: is_root,
+        preamble: [],
+        sections: [],
+    }
+}
+
+/// Parse an `.editorconfig` byte buffer into an owned [[EcDocument]] with explicit [[ParseOptions]].
+pub fn parse_bytes_with(data: [u8], opts: ParseOptions) -> EcDocument fails { EcError } {
+    std.bytes.validate_utf8(data) catch {
+        std.Malformed { .. } => fail EcError.InvalidUtf8 { offset: 0u64 },
+    }
+    let it: EcLineIter = EcLineIter.with_options(opts)
+    let is_root: bool = false
+    let has_root: bool = false
+    let preamble: Vec<EcPair> = []
+    let sections: Vec<EcSection> = []
+    let in_section: bool = false
+
+    loop {
+        let .Some(ev) = it.next(data)? else { break }
+        match ev {
+            .Section { header, line } => {
+                in_section = true
+                let pat: str = bytes_to_str_lossy(header.slice(data))
+                sections.push(EcSection {
+                    pattern: move pat,
+                    header_line: line,
+                    pairs: [],
+                })
+            },
+            .Pair { key, value, line } => {
+                let kb: [u8] = key.slice(data)
+                let vb: [u8] = value.slice(data)
+                let k_str: str = bytes_to_str_lossy(kb)
+                let v_str: str = bytes_to_str_lossy(vb)
+                if !in_section {
+                    if eq_ignore_ascii_case(kb, "root") {
+                        if parse_root_bool(vb) is .Some(b) {
+                            is_root = b
+                            has_root = true
+                        }
+                    }
+                    preamble.push(EcPair { key: move k_str, value: move v_str, line: line })
+                } else {
+                    if sections.len() > 0u64 {
+                        let sec: EcSection = sections.pop() catch {
+                            std.NotFound { .. } => EcSection { pattern: "", header_line: 0u64, pairs: [] },
+                        }
+                        sec.pairs.push(EcPair { key: move k_str, value: move v_str, line: line })
+                        sections.push(move sec)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    EcDocument {
+        is_root: is_root,
+        has_root_directive: has_root,
+        preamble: move preamble,
+        sections: move sections,
+    }
+}
+
+/// Parse an `.editorconfig` byte buffer with default EditorConfig spec options.
+@inline
+pub fn parse_bytes(data: [u8]) -> EcDocument fails { EcError } {
+    parse_bytes_with(data, ParseOptions.spec())?
+}
+
+/// Parse an `.editorconfig` string with default EditorConfig spec options.
+@inline
+pub fn parse(input: str) -> EcDocument fails { EcError } {
+    parse_bytes_with(input, ParseOptions.spec())?
+}
+
+/// Parse an `.editorconfig` string with custom [[ParseOptions]].
+@inline
+pub fn parse_with(input: str, opts: ParseOptions) -> EcDocument fails { EcError } {
+    parse_bytes_with(input, opts)?
+}

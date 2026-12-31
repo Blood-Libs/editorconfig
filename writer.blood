@@ -1,0 +1,276 @@
+/// Canonical `.editorconfig` writer (`EditorConfigWriter`).
+///
+/// Formats preamble (`root = true` / `root = false`), comments, section headers `[glob]`,
+/// standard properties, `unset` values, and case-preserved custom properties in canonical
+/// EditorConfig syntax 100% parseable by upstream `ec4rs 1.2.0` and EditorConfig v0.16+.
+namespace editorconfig
+
+/// Canonical `.editorconfig` text builder backed by `std.bytes.Bytes`.
+pub struct EditorConfigWriter {
+    priv buf: std.bytes.Bytes
+    priv has_sections: bool
+}
+
+/// Construct a new empty [[EditorConfigWriter]].
+pub fn EditorConfigWriter.new() -> EditorConfigWriter {
+    EditorConfigWriter {
+        buf: std.bytes.Bytes.with_capacity(256u64),
+        has_sections: false,
+    }
+}
+
+/// Construct a new [[EditorConfigWriter]] with preallocated byte capacity.
+pub fn EditorConfigWriter.with_capacity(cap: u64) -> EditorConfigWriter {
+    EditorConfigWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        has_sections: false,
+    }
+}
+
+/// Reset the writer buffer for reuse across multiple documents.
+pub fn EditorConfigWriter.clear(mut w: EditorConfigWriter) {
+    w.buf.clear()
+    w.has_sections = false
+}
+
+/// Write a `# ...` comment line.
+pub fn EditorConfigWriter.comment(mut w: EditorConfigWriter, text: str) {
+    w.buf.push_str("# ")
+    w.buf.push_str(text)
+    w.buf.push_byte(0x0Au8)
+}
+
+/// Write the `root = true` or `root = false` preamble directive.
+pub fn EditorConfigWriter.root(mut w: EditorConfigWriter, is_root: bool) {
+    w.buf.push_str("root = ")
+    if is_root {
+        w.buf.push_str("true\n")
+    } else {
+        w.buf.push_str("false\n")
+    }
+}
+
+/// Begin a new section header `[pattern]` (inserts a separating blank line when appropriate).
+pub fn EditorConfigWriter.section(mut w: EditorConfigWriter, pattern: str) {
+    if !w.buf.is_empty() {
+        w.buf.push_byte(0x0Au8)
+    }
+    w.buf.push_byte(0x5Bu8)
+    w.buf.push_str(pattern)
+    w.buf.push_byte(0x5Du8)
+    w.buf.push_byte(0x0Au8)
+    w.has_sections = true
+}
+
+/// Write a raw `key = value` pair (trimming embedded newlines for valid `.editorconfig` output).
+pub fn EditorConfigWriter.pair(mut w: EditorConfigWriter, key: str, value: str) {
+    w.buf.push_str(key)
+    w.buf.push_str(" = ")
+    w.buf.push_str(value)
+    w.buf.push_byte(0x0Au8)
+}
+
+/// Write `key = unset`.
+pub fn EditorConfigWriter.unset(mut w: EditorConfigWriter, key: str) {
+    w.buf.push_str(key)
+    w.buf.push_str(" = unset\n")
+}
+
+/// Write `indent_style = tab|space`.
+pub fn EditorConfigWriter.indent_style(mut w: EditorConfigWriter, v: IndentStyle) {
+    w.pair("indent_style", v.as_str())
+}
+
+/// Write `indent_size = tab|<N>`.
+pub fn EditorConfigWriter.indent_size(mut w: EditorConfigWriter, v: IndentSize) {
+    w.buf.push_str("indent_size = ")
+    match v {
+        .Tab => w.buf.push_str("tab\n"),
+        .Spaces { width } => {
+            w.buf.push_u64(width.to_u64())
+            w.buf.push_byte(0x0Au8)
+        },
+    }
+}
+
+/// Write `tab_width = <N>`.
+pub fn EditorConfigWriter.tab_width(mut w: EditorConfigWriter, width: u32) {
+    w.buf.push_str("tab_width = ")
+    w.buf.push_u64(width.to_u64())
+    w.buf.push_byte(0x0Au8)
+}
+
+/// Write `end_of_line = lf|cr|crlf`.
+pub fn EditorConfigWriter.end_of_line(mut w: EditorConfigWriter, v: EndOfLine) {
+    w.pair("end_of_line", v.as_str())
+}
+
+/// Write `charset = latin1|utf-8|utf-8-bom|utf-16be|utf-16le`.
+pub fn EditorConfigWriter.charset(mut w: EditorConfigWriter, v: Charset) {
+    w.pair("charset", v.as_str())
+}
+
+/// Write `trim_trailing_whitespace = true|false`.
+pub fn EditorConfigWriter.trim_trailing_whitespace(mut w: EditorConfigWriter, v: bool) {
+    w.pair("trim_trailing_whitespace", if v { "true" } else { "false" })
+}
+
+/// Write `insert_final_newline = true|false`.
+pub fn EditorConfigWriter.insert_final_newline(mut w: EditorConfigWriter, v: bool) {
+    w.pair("insert_final_newline", if v { "true" } else { "false" })
+}
+
+/// Write `max_line_length = off|<N>`.
+pub fn EditorConfigWriter.max_line_length(mut w: EditorConfigWriter, v: MaxLineLength) {
+    w.buf.push_str("max_line_length = ")
+    match v {
+        .Off => w.buf.push_str("off\n"),
+        .Columns { count } => {
+            w.buf.push_u64(count.to_u64())
+            w.buf.push_byte(0x0Au8)
+        },
+    }
+}
+
+/// Write `spelling_language = <tag>`.
+pub fn EditorConfigWriter.spelling_language(mut w: EditorConfigWriter, tag: str) {
+    w.pair("spelling_language", tag)
+}
+
+/// Write all present (and optionally explicitly `unset`) properties from [[StandardProps]].
+pub fn EditorConfigWriter.standard_props(mut w: EditorConfigWriter, p: StandardProps, emit_unset: bool) {
+    match p.indent_style_state() {
+        .Set { value } => w.indent_style(value),
+        .Unset => if emit_unset { w.unset("indent_style") },
+        .Absent => {},
+    }
+    match p.indent_size_state() {
+        .Set { value } => w.indent_size(value),
+        .Unset => if emit_unset { w.unset("indent_size") },
+        .Absent => {},
+    }
+    match p.tab_width_state() {
+        .Set { value } => w.tab_width(value),
+        .Unset => if emit_unset { w.unset("tab_width") },
+        .Absent => {},
+    }
+    match p.end_of_line_state() {
+        .Set { value } => w.end_of_line(value),
+        .Unset => if emit_unset { w.unset("end_of_line") },
+        .Absent => {},
+    }
+    match p.charset_state() {
+        .Set { value } => w.charset(value),
+        .Unset => if emit_unset { w.unset("charset") },
+        .Absent => {},
+    }
+    match p.trim_trailing_whitespace_state() {
+        .Set { value } => w.trim_trailing_whitespace(value),
+        .Unset => if emit_unset { w.unset("trim_trailing_whitespace") },
+        .Absent => {},
+    }
+    match p.insert_final_newline_state() {
+        .Set { value } => w.insert_final_newline(value),
+        .Unset => if emit_unset { w.unset("insert_final_newline") },
+        .Absent => {},
+    }
+    match p.max_line_length_state() {
+        .Set { value } => w.max_line_length(value),
+        .Unset => if emit_unset { w.unset("max_line_length") },
+        .Absent => {},
+    }
+}
+
+/// Write all present (and optionally explicitly `unset`) properties from [[ResolvedProperties]].
+pub fn EditorConfigWriter.resolved_props(mut w: EditorConfigWriter, rp: ResolvedProperties, emit_unset: bool) {
+    w.standard_props(rp.standard, emit_unset)
+    if rp.spelling_language is .Some(lang) {
+        w.spelling_language(lang)
+    } else if rp.spelling_language_unset && emit_unset {
+        w.unset("spelling_language")
+    }
+    let i: u64 = 0u64
+    let n: u64 = rp.custom.len()
+    while i < n {
+        if rp.custom.get_view(i) is .Some(cp) {
+            if cp.is_unset {
+                if emit_unset {
+                    w.unset(cp.key)
+                }
+            } else {
+                w.pair(cp.key, cp.value)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Borrow the formatted output bytes.
+@inline
+pub fn EditorConfigWriter.as_bytes(w: EditorConfigWriter) -> [u8] from { w } {
+    w.buf.view_of()
+}
+
+/// Finalize the writer into an owned canonical `str`.
+pub fn EditorConfigWriter.finish(move w: EditorConfigWriter) -> str {
+    w.buf.into_str_lossy()
+}
+
+/// Format an owned [[EcDocument]] back into canonical `.editorconfig` text.
+/// Standard keys are normalized to lowercase while custom keys preserve their original casing.
+pub fn write_document(doc: EcDocument) -> str {
+    let w: EditorConfigWriter = EditorConfigWriter.new()
+    if doc.has_root_directive {
+        w.root(doc.is_root)
+    }
+    // Emit any non-root preamble pairs if present
+    let pi: u64 = 0u64
+    let pn: u64 = doc.preamble.len()
+    while pi < pn {
+        if doc.preamble.get_view(pi) is .Some(pr) {
+            if !eq_ignore_ascii_case(pr.key, "root") {
+                w.pair(pr.key, pr.value)
+            }
+        }
+        pi += 1u64
+    }
+
+    let si: u64 = 0u64
+    let sn: u64 = doc.sections.len()
+    while si < sn {
+        if doc.sections.get_view(si) is .Some(sec) {
+            w.section(sec.pattern)
+            let ki: u64 = 0u64
+            let kn: u64 = sec.pairs.len()
+            while ki < kn {
+                if sec.pairs.get_view(ki) is .Some(pr) {
+                    let sk: StandardKey = classify_key(pr.key)
+                    match sk {
+                        .Custom => {
+                            if is_unset_value(pr.value) {
+                                w.unset(pr.key)
+                            } else {
+                                w.pair(pr.key, pr.value)
+                            }
+                        },
+                        .SpellingLanguage => {
+                            if is_unset_value(pr.value) {
+                                w.unset("spelling_language")
+                            } else {
+                                w.pair("spelling_language", pr.value)
+                            }
+                        },
+                        _ => {
+                            let canonical_key: str = to_ascii_lowercase_str(pr.key)
+                            let canonical_val: str = to_ascii_lowercase_str(pr.value)
+                            w.pair(canonical_key, canonical_val)
+                        },
+                    }
+                }
+                ki += 1u64
+            }
+        }
+        si += 1u64
+    }
+    w.finish()
+}

@@ -1,0 +1,513 @@
+/// Sans-I/O single-config and multi-file hierarchical EditorConfig cascade resolver.
+///
+/// Provides two complementary layers:
+/// 1. **Zero-allocation streaming & pre-indexed resolution (`@budget(max_heap_allocs: 0)`):**
+///    - `resolve_in_single_config` / `resolve_in_single_config_with`
+///    - `IndexedSection` + `index_sections_into` + `apply_indexed_sections`
+///    - `path_relative_to_dir` (exact directory boundary prefix stripping)
+/// 2. **Multi-file hierarchy resolver (`EditorConfigResolver`):**
+///    - Stores an in-memory set of `(dir_prefix, config)` layers (`caps: []`, zero I/O!).
+///    - For any target path, selects all ancestor configs from the file's directory upward,
+///      **stopping immediately at the deepest `root = true`**, applies them from outermost
+///      ancestor down to innermost directory, and runs `apply_fallbacks()`.
+namespace editorconfig
+
+// ---------------------------------------------------------------------------
+// Directory containment & relative-path helpers (0 heap allocations)
+// ---------------------------------------------------------------------------
+
+/// Strip leading `/` and `./` and trailing `/` from a directory prefix slice, returning a [[Range]].
+@inline
+pub fn normalize_dir_range(dir: [u8]) -> Range {
+    let n: u64 = dir.len()
+    let a: u64 = 0u64
+    loop {
+        while a < n && dir[a] == 0x2Fu8 {
+            a += 1u64
+        }
+        if a + 1u64 < n && dir[a] == 0x2Eu8 && dir[a + 1u64] == 0x2Fu8 {
+            a += 2u64
+            continue
+        }
+        break
+    }
+    let b: u64 = n
+    while b > a && dir[b - 1u64] == 0x2Fu8 {
+        b -= 1u64
+    }
+    // Single "." means root directory ""
+    if b == a + 1u64 && dir[a] == 0x2Eu8 {
+        return Range.empty(a)
+    }
+    Range.new(a, b)
+}
+
+/// If `path` is inside directory `dir_prefix`, return the byte range of the relative path
+/// inside `path` (0 heap allocations). Returns `.None` if `path` is not under `dir_prefix`.
+///
+/// Examples:
+/// - `dir_prefix = ""`, `path = "packages/web/App.tsx"` -> `.Some("packages/web/App.tsx")`
+/// - `dir_prefix = "packages/web"`, `path = "packages/web/App.tsx"` -> `.Some("App.tsx")`
+/// - `dir_prefix = "packages/web"`, `path = "packages/web-extra/App.tsx"` -> `.None`
+pub fn path_relative_to_dir(path: [u8], dir_prefix: [u8]) -> Option<Range> {
+    let p_n: u64 = path.len()
+    let p_start: u64 = 0u64
+    loop {
+        while p_start < p_n && path[p_start] == 0x2Fu8 {
+            p_start += 1u64
+        }
+        if p_start + 1u64 < p_n && path[p_start] == 0x2Eu8 && path[p_start + 1u64] == 0x2Fu8 {
+            p_start += 2u64
+            continue
+        }
+        break
+    }
+    if p_start >= p_n {
+        return .None
+    }
+
+    let dr: Range = normalize_dir_range(dir_prefix)
+    let d_len: u64 = dr.len()
+    if d_len == 0u64 {
+        return .Some(Range.new(p_start, p_n))
+    }
+
+    // Must match `dir_prefix` followed by `/`
+    if p_n - p_start <= d_len {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < d_len {
+        if path[p_start + i] != dir_prefix[dr.start + i] {
+            return .None
+        }
+        i += 1u64
+    }
+    let sep_pos: u64 = p_start + d_len
+    if path[sep_pos] != 0x2Fu8 {
+        return .None
+    }
+    let rel_start: u64 = sep_pos + 1u64
+    while rel_start < p_n && path[rel_start] == 0x2Fu8 {
+        rel_start += 1u64
+    }
+    if rel_start >= p_n {
+        return .None
+    }
+    .Some(Range.new(rel_start, p_n))
+}
+
+/// Count the directory depth of a normalized directory prefix (`""` -> 0, `"a"` -> 1, `"a/b"` -> 2).
+@inline
+pub fn dir_depth(dir_prefix: [u8]) -> u64 {
+    let dr: Range = normalize_dir_range(dir_prefix)
+    if dr.is_empty() {
+        return 0u64
+    }
+    let depth: u64 = 1u64
+    let i: u64 = dr.start
+    while i < dr.end {
+        if dir_prefix[i] == 0x2Fu8 {
+            depth += 1u64
+            while i < dr.end && dir_prefix[i] == 0x2Fu8 {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    depth
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation single-config & pre-indexed resolution (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Resolve a single `.editorconfig` byte buffer against `rel_path` directly into `props`
+/// with **0 heap allocations** (`@budget(max_heap_allocs: 0)` proven!).
+///
+/// Returns `is_root` (`true` if the preamble had `root = true`).
+/// Caller can call `props.apply_fallbacks()` after applying all applicable config files.
+pub fn resolve_in_single_config_with(
+    config_bytes: [u8],
+    rel_path: [u8],
+    opts: ParseOptions,
+    mut props: StandardProps,
+) -> bool fails { EcError } {
+    let sit: EcSectionIter = EcSectionIter.open(config_bytes, opts)?
+    let is_root: bool = sit.is_root
+    loop {
+        let .Some(sec) = sit.next(config_bytes)? else { break }
+        let hdr: [u8] = sec.header.slice(config_bytes)
+        let hint: GlobHint = analyze_glob(hdr)
+        if glob_matches_with_hint(hdr, hint, rel_path, DEFAULT_MAX_GLOB_STEPS)? {
+            let pit: EcPairIter = sec.pairs(opts)
+            loop {
+                let .Some(pair) = pit.next(config_bytes)? else { break }
+                props.apply_pair(pair.key.slice(config_bytes), pair.value.slice(config_bytes))
+            }
+        }
+    }
+    is_root
+}
+
+/// Resolve a single `.editorconfig` buffer with default `ParseOptions.spec()` and apply fallbacks
+/// with **0 heap allocations** (`@budget(max_heap_allocs: 0)` proven!).
+pub fn resolve_in_single_config(
+    config_bytes: [u8],
+    rel_path: [u8],
+) -> StandardProps fails { EcError } {
+    let props: StandardProps = StandardProps.new()
+    let _ = resolve_in_single_config_with(config_bytes, rel_path, ParseOptions.spec(), mut props)?
+    props.apply_fallbacks()
+    props
+}
+
+/// Compact pre-indexed section descriptor (`@derive(Copy)`, 60 bytes <= 64B) for zero-allocation
+/// batch resolution of hundreds or thousands of paths against pre-scanned `.editorconfig` buffers.
+///
+/// Pre-parses all standard properties in the section body ONCE during `index_sections_into` into
+/// `props` (`StandardProps`), while retaining `body` for callers needing custom properties.
+@derive(Copy, Eq, Show)
+pub struct IndexedSection {
+    pub header: Range
+    pub body: Range
+    pub props: StandardProps
+    pub hint: GlobHint
+    pub header_line: u32
+}
+
+/// Construct an empty placeholder [[IndexedSection]] for initializing fixed-size stack arrays.
+@inline
+pub fn IndexedSection.empty() -> IndexedSection {
+    IndexedSection {
+        header: Range.empty(0u64),
+        body: Range.empty(0u64),
+        props: StandardProps.new(),
+        hint: GlobHint { kind: .General, anchored: false, has_double_star: false },
+        header_line: 0u32,
+    }
+}
+
+/// Pre-scan an `.editorconfig` buffer into a caller-provided fixed array of [[IndexedSection]]s
+/// with **0 heap allocations**.
+///
+/// Strictly parses every line & pair in every section once according to `opts`, pre-classifying
+/// each glob (`GlobHint`) and pre-folding each section's standard properties (`StandardProps`).
+/// Returns `(is_root, section_count)`. Fails with `EcError.BufferTooSmall` if `out` is too small.
+pub fn index_sections_into(
+    config_bytes: [u8],
+    opts: ParseOptions,
+    mut out: [IndexedSection],
+) -> (bool, u64) fails { EcError } {
+    let sit: EcSectionIter = EcSectionIter.open(config_bytes, opts)?
+    let is_root: bool = sit.is_root
+    let cap: u64 = out.len()
+    let count: u64 = 0u64
+    loop {
+        let .Some(sec) = sit.next(config_bytes)? else { break }
+        if count >= cap {
+            fail EcError.BufferTooSmall { needed: count + 1u64, capacity: cap }
+        }
+        let hint: GlobHint = analyze_glob(sec.header.slice(config_bytes))
+        let sec_props: StandardProps = StandardProps.new()
+        let pit: EcPairIter = sec.pairs(opts)
+        loop {
+            let .Some(pair) = pit.next(config_bytes)? else { break }
+            sec_props.apply_pair(pair.key.slice(config_bytes), pair.value.slice(config_bytes))
+        }
+        let hline: u32 = if sec.header_line > 0xFFFF_FFFFu64 {
+            0xFFFF_FFFFu32
+        } else {
+            sec.header_line.to_u32()
+        }
+        out[count] = IndexedSection {
+            header: sec.header,
+            body: sec.body,
+            props: sec_props,
+            hint: hint,
+            header_line: hline,
+        }
+        count += 1u64
+    }
+    (is_root, count)
+}
+
+/// Apply a pre-indexed slice of [[IndexedSection]]s from `config_bytes` against `rel_path`
+/// into `props` with **0 heap allocations** and O(1) property merging per matching section.
+pub fn apply_indexed_sections(
+    config_bytes: [u8],
+    sections: [IndexedSection],
+    rel_path: [u8],
+    mut props: StandardProps,
+) fails { EcError } {
+    let n: u64 = sections.len()
+    let i: u64 = 0u64
+    while i < n {
+        let sec: IndexedSection = sections[i]
+        let hdr: [u8] = sec.header.slice(config_bytes)
+        if glob_matches_with_hint(hdr, sec.hint, rel_path, DEFAULT_MAX_GLOB_STEPS)? {
+            props.merge(sec.props)
+        }
+        i += 1u64
+    }
+}
+
+/// Pre-indexed owned single config (compiled glob hints + parsed sections) used by [[EditorConfigResolver]].
+priv struct CompiledSection {
+    pub pattern: str
+    pub hint: GlobHint
+    pub pairs: Vec<EcPair>
+}
+
+/// A parsed `.editorconfig` layer anchored at `dir_prefix` inside an [[EditorConfigResolver]].
+priv struct ResolverLayer {
+    pub dir_prefix: str
+    pub depth: u64
+    pub is_root: bool
+    pub sections: Vec<CompiledSection>
+}
+
+/// Sans-I/O hierarchical `.editorconfig` resolver (`caps: []`, zero filesystem access).
+///
+/// Register any number of `.editorconfig` files at their relative directory prefixes
+/// (e.g. `""` for repo root, `"packages/web"`, `"crates/core"`). Layers may be added in any
+/// order; `resolve(path)` automatically:
+/// 1. Finds every layer whose `dir_prefix` is an ancestor directory of `path`.
+/// 2. Sorts matching layers from deepest (closest to `path`) up toward root (`""`).
+/// 3. Truncates the upward walk immediately at the deepest layer with `root = true`.
+/// 4. Applies the surviving layers from outermost ancestor down to innermost directory,
+///    matching each section's glob against `path` relative to that layer's `dir_prefix`.
+/// 5. Runs official EditorConfig `apply_fallbacks()`.
+pub struct EditorConfigResolver {
+    priv layers: Vec<ResolverLayer>
+    pub opts: ParseOptions
+}
+
+/// Construct a new empty [[EditorConfigResolver]] with `ParseOptions.spec()`.
+pub fn EditorConfigResolver.new() -> EditorConfigResolver {
+    EditorConfigResolver { layers: [], opts: ParseOptions.spec() }
+}
+
+/// Construct a new empty [[EditorConfigResolver]] with custom [[ParseOptions]].
+pub fn EditorConfigResolver.with_options(opts: ParseOptions) -> EditorConfigResolver {
+    EditorConfigResolver { layers: [], opts: opts }
+}
+
+/// Return the number of registered `.editorconfig` layers.
+@inline
+pub fn EditorConfigResolver.len(r: EditorConfigResolver) -> u64 {
+    r.layers.len()
+}
+
+/// Return `true` if no layers have been registered.
+@inline
+pub fn EditorConfigResolver.is_empty(r: EditorConfigResolver) -> bool {
+    r.layers.is_empty()
+}
+
+/// Add a parsed [[EcDocument]] at directory `dir_prefix` (`""` for repository root).
+pub fn EditorConfigResolver.add_document(
+    mut r: EditorConfigResolver,
+    dir_prefix: str,
+    doc: EcDocument,
+) {
+    let dr: Range = normalize_dir_range(dir_prefix)
+    let norm_dir: str = bytes_to_str_lossy(dr.slice(dir_prefix))
+    let d: u64 = dir_depth(norm_dir)
+    let compiled: Vec<CompiledSection> = Vec.with_capacity<CompiledSection>(doc.sections.len())
+    let si: u64 = 0u64
+    let sn: u64 = doc.sections.len()
+    while si < sn {
+        if doc.sections.get_view(si) is .Some(sec) {
+            let hint: GlobHint = analyze_glob(sec.pattern)
+            let pairs_copy: Vec<EcPair> = Vec.with_capacity<EcPair>(sec.pairs.len())
+            let pi: u64 = 0u64
+            let pn: u64 = sec.pairs.len()
+            while pi < pn {
+                if sec.pairs.get_view(pi) is .Some(pr) {
+                    pairs_copy.push(EcPair {
+                        key: pr.key.clone(),
+                        value: pr.value.clone(),
+                        line: pr.line,
+                    })
+                }
+                pi += 1u64
+            }
+            compiled.push(CompiledSection {
+                pattern: sec.pattern.clone(),
+                hint: hint,
+                pairs: move pairs_copy,
+            })
+        }
+        si += 1u64
+    }
+    r.layers.push(ResolverLayer {
+        dir_prefix: move norm_dir,
+        depth: d,
+        is_root: doc.is_root,
+        sections: move compiled,
+    })
+}
+
+/// Parse raw `.editorconfig` bytes and register them at `dir_prefix` (`""` for root).
+pub fn EditorConfigResolver.add_config_bytes(
+    mut r: EditorConfigResolver,
+    dir_prefix: str,
+    config_bytes: [u8],
+) fails { EcError } {
+    let doc: EcDocument = parse_bytes_with(config_bytes, r.opts)?
+    r.add_document(dir_prefix, doc)
+}
+
+/// Parse an `.editorconfig` string and register it at `dir_prefix` (`""` for root).
+pub fn EditorConfigResolver.add_config(
+    mut r: EditorConfigResolver,
+    dir_prefix: str,
+    config_text: str,
+) fails { EcError } {
+    r.add_config_bytes(dir_prefix, config_text)?
+}
+
+/// Internal helper: collect indices of ancestor layers applicable to `path`, ordered
+/// outermost-to-innermost and already truncated at the deepest `root = true` layer.
+priv fn collect_applicable_layers(r: EditorConfigResolver, path: [u8]) -> Vec<u64> {
+    // 1. Gather all matching `(layer_index)`
+    let matched: Vec<u64> = []
+    let n: u64 = r.layers.len()
+    let i: u64 = 0u64
+    while i < n {
+        if r.layers.get_view(i) is .Some(layer) {
+            if path_relative_to_dir(path, layer.dir_prefix).is_some() {
+                matched.push(i)
+            }
+        }
+        i += 1u64
+    }
+
+    // 2. Insertion-sort matched indices by ascending `depth` (shallowest / root first, deepest last).
+    //    Stable tie-breaker preserves registration order for same-directory layers.
+    let m: u64 = matched.len()
+    let a: u64 = 1u64
+    while a < m {
+        let key_idx: u64 = matched[a]
+        let key_depth: u64 = if r.layers.get_view(key_idx) is .Some(l) { l.depth } else { 0u64 }
+        let b: u64 = a
+        while b > 0u64 {
+            let prev_idx: u64 = matched[b - 1u64]
+            let prev_depth: u64 = if r.layers.get_view(prev_idx) is .Some(l) { l.depth } else { 0u64 }
+            if prev_depth > key_depth {
+                matched[b] = prev_idx
+                b -= 1u64
+            } else {
+                break
+            }
+        }
+        matched[b] = key_idx
+        a += 1u64
+    }
+
+    // 3. Find the deepest (rightmost) layer with `is_root == true` and drop all shallower ancestors!
+    let start_pos: u64 = 0u64
+    let k: u64 = m
+    while k > 0u64 {
+        k -= 1u64
+        let idx: u64 = matched[k]
+        if r.layers.get_view(idx) is .Some(layer) {
+            if layer.is_root {
+                start_pos = k
+                break
+            }
+        }
+    }
+
+    if start_pos == 0u64 {
+        return matched
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(m - start_pos)
+    let j: u64 = start_pos
+    while j < m {
+        out.push(matched[j])
+        j += 1u64
+    }
+    out
+}
+
+/// Resolve full [[ResolvedProperties]] (standard + `spelling_language` + custom properties +
+/// fallbacks) for `path` across the registered `.editorconfig` hierarchy.
+pub fn EditorConfigResolver.resolve(
+    r: EditorConfigResolver,
+    path: [u8],
+) -> ResolvedProperties fails { EcError } {
+    let props: ResolvedProperties = ResolvedProperties.new()
+    let order: Vec<u64> = collect_applicable_layers(r, path)
+    let oi: u64 = 0u64
+    let on: u64 = order.len()
+    while oi < on {
+        let layer_idx: u64 = order[oi]
+        if r.layers.get_view(layer_idx) is .Some(layer) {
+            if path_relative_to_dir(path, layer.dir_prefix) is .Some(rel_range) {
+                let rel_path: [u8] = rel_range.slice(path)
+                let si: u64 = 0u64
+                let sn: u64 = layer.sections.len()
+                while si < sn {
+                    if layer.sections.get_view(si) is .Some(sec) {
+                        if glob_matches_with_hint(sec.pattern, sec.hint, rel_path, DEFAULT_MAX_GLOB_STEPS)? {
+                            let pi: u64 = 0u64
+                            let pn: u64 = sec.pairs.len()
+                            while pi < pn {
+                                if sec.pairs.get_view(pi) is .Some(pr) {
+                                    props.apply_pair(pr.key, pr.value)
+                                }
+                                pi += 1u64
+                            }
+                        }
+                    }
+                    si += 1u64
+                }
+            }
+        }
+        oi += 1u64
+    }
+    props.apply_fallbacks()
+    props
+}
+
+/// Resolve only the 8 standard scalar properties ([[StandardProps]] + fallbacks) for `path`.
+pub fn EditorConfigResolver.resolve_standard(
+    r: EditorConfigResolver,
+    path: [u8],
+) -> StandardProps fails { EcError } {
+    let props: StandardProps = StandardProps.new()
+    let order: Vec<u64> = collect_applicable_layers(r, path)
+    let oi: u64 = 0u64
+    let on: u64 = order.len()
+    while oi < on {
+        let layer_idx: u64 = order[oi]
+        if r.layers.get_view(layer_idx) is .Some(layer) {
+            if path_relative_to_dir(path, layer.dir_prefix) is .Some(rel_range) {
+                let rel_path: [u8] = rel_range.slice(path)
+                let si: u64 = 0u64
+                let sn: u64 = layer.sections.len()
+                while si < sn {
+                    if layer.sections.get_view(si) is .Some(sec) {
+                        if glob_matches_with_hint(sec.pattern, sec.hint, rel_path, DEFAULT_MAX_GLOB_STEPS)? {
+                            let pi: u64 = 0u64
+                            let pn: u64 = sec.pairs.len()
+                            while pi < pn {
+                                if sec.pairs.get_view(pi) is .Some(pr) {
+                                    props.apply_pair(pr.key, pr.value)
+                                }
+                                pi += 1u64
+                            }
+                        }
+                    }
+                    si += 1u64
+                }
+            }
+        }
+        oi += 1u64
+    }
+    props.apply_fallbacks()
+    props
+}

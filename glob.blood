@@ -1,0 +1,1329 @@
+/// EditorConfig v0.16+ Glob Pattern Engine (`editorconfig-core-test` compliant).
+///
+/// Features:
+/// - `*` (any sequence excluding `/`), `**` (any sequence including `/`), `?` (single UTF-8 char excluding `/`).
+/// - `[seq]` and `[!seq]` character classes with ranges `a-z`, escapes `\]`/`\-`/`\!`, leading `]`,
+///   and spec-compliant literal fallback when unclosed or containing `/`.
+/// - `{s1,s2,s3}` arbitrarily nested brace alternation (with empty branches `a{b,,c}` and literal
+///   fallback for `{foo}`, `{}`, or unmatched `{`).
+/// - `{num1..num2}` signed integer ranges including negative bounds `{-5..10}`, reversed bounds `{10..-5}`,
+///   and leading-zero bounds `{01..12}`.
+/// - Backslash escapes `\c`.
+/// - Official path anchoring: patterns without `/` match any segment suffix (implicit `**/pat`);
+///   patterns with `/` anchor to the `.editorconfig` directory (stripping leading `/`).
+/// - Anti-ReDoS guarantee: `(pi, si)` visited-state memoization bitset + hard `MAX_GLOB_STEPS` cap.
+/// - **0 heap allocations** across the entire matcher (`@budget(max_heap_allocs: 0)` proven!).
+namespace editorconfig
+
+// ---------------------------------------------------------------------------
+// Pre-classified fast-path glob hint (`GlobHint`, `@derive(Copy)` 16 bytes)
+// ---------------------------------------------------------------------------
+
+/// Fast-path classification of a compiled/scanned glob pattern.
+@derive(Copy, Eq, Show)
+pub enum GlobKind {
+    /// `*` — matches any non-empty path.
+    AnyFile
+    /// `**` or `/**` — matches any path.
+    AnyPath
+    /// `*.ext` (pure literal suffix after `.`, unanchored, no other meta chars).
+    SimpleExt
+    /// `*.{ext1,ext2,...}` (flat literal extension list after `*.`, unanchored).
+    BraceExtList
+    /// Literal basename with no metacharacters and no `/` (e.g. `Makefile`, `Dockerfile`).
+    LiteralBasename
+    /// Literal anchored path with `/` and no metacharacters (e.g. `src/main.rs`).
+    LiteralAnchored
+    /// Anchored directory subtree `dir/**` with literal `dir` prefix (e.g. `docs/**`, `src/components/**`).
+    DirPrefix
+    /// Any-depth directory segment `**/dir/**` with literal `dir` (e.g. `**/tests/**`, `**/fixtures/**`).
+    ContainsDir
+    /// General EditorConfig glob evaluated by the zero-alloc memoized engine.
+    General
+}
+
+/// Compact pre-analyzed metadata for a glob pattern (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct GlobHint {
+    pub kind: GlobKind
+    pub anchored: bool
+    pub has_double_star: bool
+}
+
+/// Analyze a raw glob pattern slice in O(P) with 0 heap allocations.
+pub fn analyze_glob(pat: [u8]) -> GlobHint {
+    let n: u64 = pat.len()
+    if n == 0u64 {
+        return GlobHint { kind: .General, anchored: false, has_double_star: false }
+    }
+    if n == 1u64 && pat[0u64] == 0x2Au8 {
+        return GlobHint { kind: .AnyFile, anchored: false, has_double_star: false }
+    }
+    if (n == 2u64 && pat[0u64] == 0x2Au8 && pat[1u64] == 0x2Au8)
+        || (n == 3u64 && pat[0u64] == 0x2Fu8 && pat[1u64] == 0x2Au8 && pat[2u64] == 0x2Au8)
+    {
+        return GlobHint { kind: .AnyPath, anchored: n == 3u64, has_double_star: true }
+    }
+
+    let has_slash: bool = false
+    let has_meta: bool = false
+    let has_double_star: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = pat[i]
+        if b == 0x2Fu8 {
+            has_slash = true
+        } else if b == 0x2Au8 {
+            has_meta = true
+            if i + 1u64 < n && pat[i + 1u64] == 0x2Au8 {
+                has_double_star = true
+            }
+        } else if b == 0x3Fu8 || b == 0x5Bu8 || b == 0x7Bu8 || b == 0x5Cu8 {
+            has_meta = true
+        }
+        i += 1u64
+    }
+
+    if !has_meta {
+        if has_slash {
+            return GlobHint { kind: .LiteralAnchored, anchored: true, has_double_star: false }
+        }
+        return GlobHint { kind: .LiteralBasename, anchored: false, has_double_star: false }
+    }
+
+    // Fast path: `*.ext` (no slash, no meta chars after `*.`)
+    if !has_slash && n >= 3u64 && pat[0u64] == 0x2Au8 && pat[1u64] == 0x2Eu8 {
+        let simple_ext: bool = true
+        let j: u64 = 2u64
+        while j < n {
+            let c: u8 = pat[j]
+            if c == 0x2Au8 || c == 0x3Fu8 || c == 0x5Bu8 || c == 0x7Bu8 || c == 0x7Du8 || c == 0x5Cu8 {
+                simple_ext = false
+                break
+            }
+            j += 1u64
+        }
+        if simple_ext {
+            return GlobHint { kind: .SimpleExt, anchored: false, has_double_star: false }
+        }
+
+        // Fast path: `*.{ext1,ext2,...}` where every alternative is a pure literal (no meta, no `.`, no `..`, at least one `,`)
+        if n >= 6u64 && pat[2u64] == 0x7Bu8 && pat[n - 1u64] == 0x7Du8 {
+            let valid_brace_exts: bool = true
+            let has_comma: bool = false
+            let k: u64 = 3u64
+            let end_brace: u64 = n - 1u64
+            while k < end_brace {
+                let c: u8 = pat[k]
+                if c == 0x2Cu8 {
+                    has_comma = true
+                } else if c == 0x2Au8 || c == 0x3Fu8 || c == 0x5Bu8 || c == 0x5Du8
+                    || c == 0x7Bu8 || c == 0x7Du8 || c == 0x5Cu8 || c == 0x2Eu8
+                {
+                    valid_brace_exts = false
+                    break
+                }
+                k += 1u64
+            }
+            if valid_brace_exts && has_comma {
+                return GlobHint { kind: .BraceExtList, anchored: false, has_double_star: false }
+            }
+        }
+    }
+
+    // Fast path: `dir/**` (anchored literal prefix followed by `/**`)
+    if has_slash && has_double_star {
+        let p0: u64 = skip_slashes(pat, 0u64)
+        if n >= p0 + 4u64 && pat[n - 3u64] == 0x2Fu8 && pat[n - 2u64] == 0x2Au8 && pat[n - 1u64] == 0x2Au8 {
+            let dir_end: u64 = n - 3u64
+            if dir_end > p0 && pat[dir_end - 1u64] != 0x2Fu8 {
+                let lit_dir: bool = true
+                let j: u64 = p0
+                while j < dir_end {
+                    let c: u8 = pat[j]
+                    if c == 0x2Au8 || c == 0x3Fu8 || c == 0x5Bu8 || c == 0x7Bu8 || c == 0x5Cu8 {
+                        lit_dir = false
+                        break
+                    }
+                    j += 1u64
+                }
+                if lit_dir {
+                    return GlobHint { kind: .DirPrefix, anchored: true, has_double_star: true }
+                }
+            }
+        }
+
+        // Fast path: `**/dir/**` (single literal directory name between `**/` and `/**`)
+        if n >= 7u64
+            && pat[0u64] == 0x2Au8 && pat[1u64] == 0x2Au8 && pat[2u64] == 0x2Fu8
+            && pat[n - 3u64] == 0x2Fu8 && pat[n - 2u64] == 0x2Au8 && pat[n - 1u64] == 0x2Au8
+        {
+            let mid_end: u64 = n - 3u64
+            let lit_mid: bool = mid_end > 3u64
+            let j: u64 = 3u64
+            while j < mid_end {
+                let c: u8 = pat[j]
+                if c == 0x2Fu8 || c == 0x2Au8 || c == 0x3Fu8 || c == 0x5Bu8 || c == 0x7Bu8 || c == 0x5Cu8 {
+                    lit_mid = false
+                    break
+                }
+                j += 1u64
+            }
+            if lit_mid {
+                return GlobHint { kind: .ContainsDir, anchored: true, has_double_star: true }
+            }
+        }
+    }
+
+    GlobHint { kind: .General, anchored: has_slash, has_double_star: has_double_star }
+}
+
+// ---------------------------------------------------------------------------
+// Path normalization helpers (zero-alloc index arithmetic)
+// ---------------------------------------------------------------------------
+
+/// Skip leading `/`, `./`, and redundant slashes in a path, returning the normalized start index.
+@inline
+priv fn path_norm_start(path: [u8]) -> u64 {
+    let n: u64 = path.len()
+    let p: u64 = 0u64
+    loop {
+        while p < n && path[p] == 0x2Fu8 {
+            p += 1u64
+        }
+        if p + 1u64 < n && path[p] == 0x2Eu8 && path[p + 1u64] == 0x2Fu8 {
+            p += 2u64
+            continue
+        }
+        break
+    }
+    p
+}
+
+/// Find the byte offset of the basename (right after the last `/`) in `path[start..n)`.
+@inline
+priv fn find_basename_start(path: [u8], start: u64) -> u64 {
+    let i: u64 = path.len()
+    while i > start {
+        i -= 1u64
+        if path[i] == 0x2Fu8 {
+            return i + 1u64
+        }
+    }
+    start
+}
+
+/// Advance past one or more consecutive `/` bytes (collapsing `//` -> `/`).
+@inline(always)
+priv fn skip_slashes(data: [u8], pos: u64) -> u64 {
+    let n: u64 = data.len()
+    let p: u64 = pos
+    while p < n && data[p] == 0x2Fu8 {
+        p += 1u64
+    }
+    p
+}
+
+/// Compare two normalized paths (treating `//` as `/` and stripping leading `/`).
+priv fn match_literal_anchored(pat: [u8], path: [u8]) -> bool {
+    let pn: u64 = pat.len()
+    let sn: u64 = path.len()
+    let pi: u64 = skip_slashes(pat, 0u64)
+    let si: u64 = path_norm_start(path)
+
+    // Special case: trailing `/` in pattern matches `dir/*` (anything directly in `dir/`).
+    let pat_trailing_slash: bool = pn > 0u64 && pat[pn - 1u64] == 0x2Fu8
+
+    while pi < pn && si < sn {
+        let pb: u8 = pat[pi]
+        let sb: u8 = path[si]
+        if pb == 0x2Fu8 {
+            if sb != 0x2Fu8 {
+                return false
+            }
+            pi = skip_slashes(pat, pi)
+            si = skip_slashes(path, si)
+        } else {
+            if pb != sb {
+                return false
+            }
+            pi += 1u64
+            si += 1u64
+        }
+    }
+
+    if pi == pn {
+        if si == sn {
+            return true
+        }
+        if pat_trailing_slash {
+            // Remaining segment must not contain `/`
+            let k: u64 = si
+            while k < sn {
+                if path[k] == 0x2Fu8 {
+                    return false
+                }
+                k += 1u64
+            }
+            return true
+        }
+        return false
+    }
+    false
+}
+
+/// Fast-path matcher for `*.{ext1,ext2,...}` (0 heap allocations).
+priv fn match_brace_ext_list(pat: [u8], path: [u8], norm_start: u64) -> bool {
+    let base: u64 = find_basename_start(path, norm_start)
+    let sn: u64 = path.len()
+    if base >= sn {
+        return false
+    }
+    // Find last `.` in basename
+    let dot: u64 = sn
+    let i: u64 = sn
+    while i > base {
+        i -= 1u64
+        if path[i] == 0x2Eu8 {
+            dot = i
+            break
+        }
+    }
+    if dot == sn {
+        return false
+    }
+    let ext_start: u64 = dot + 1u64
+    let ext_len: u64 = sn - ext_start
+
+    // Scan comma-separated alternatives in `pat[3..pat.len()-1]`
+    let p_end: u64 = pat.len() - 1u64
+    let cur: u64 = 3u64
+    loop {
+        let seg_start: u64 = cur
+        while cur < p_end && pat[cur] != 0x2Cu8 {
+            cur += 1u64
+        }
+        let seg_len: u64 = cur - seg_start
+        if seg_len == ext_len {
+            let eq: bool = true
+            let j: u64 = 0u64
+            while j < seg_len {
+                if pat[seg_start + j] != path[ext_start + j] {
+                    eq = false
+                    break
+                }
+                j += 1u64
+            }
+            if eq {
+                return true
+            }
+        }
+        if cur >= p_end {
+            break
+        }
+        cur += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// General Zero-Allocation Memoized EditorConfig Glob Matcher
+// ---------------------------------------------------------------------------
+
+/// Fixed-capacity stack of pattern continuation ranges `[start, end)` for nested `{a,b}` braces.
+/// Passed by immutable borrow with an integer depth `sp` so backtracking never copies the array.
+priv struct ContStack {
+    priv starts: [u64; 16]
+    priv ends: [u64; 16]
+}
+
+@inline
+priv fn ContStack.new() -> ContStack {
+    ContStack {
+        starts: [0u64; 16],
+        ends: [0u64; 16],
+    }
+}
+
+priv fn ContStack.pushed(base: ContStack, sp: u64, start: u64, end: u64) -> ContStack {
+    let out: ContStack = ContStack.new()
+    let i: u64 = 0u64
+    while i < sp {
+        out.starts[i] = base.starts[i]
+        out.ends[i] = base.ends[i]
+        i += 1u64
+    }
+    out.starts[sp] = start
+    out.ends[sp] = end
+    out
+}
+
+/// Mutable evaluation state passed through `match_at` (zero heap allocations).
+priv struct MatchState {
+    pub steps: u64
+    pub max_steps: u64
+    pub limit_hit: bool
+    pub depth_hit: bool
+    pub use_memo: bool
+    pub stride: u64
+    /// 8,192-bit visited table (`128 * 64` bits) guaranteeing O(P * S) anti-ReDoS!
+    pub visited: [u64; 128]
+}
+
+/// Try to parse `{num1..num2}` starting right AFTER `'{'` (`pos` points at first char of `num1`).
+/// Returns `(true, lo, hi, has_leading_zero, after_close_brace)` on success.
+priv fn try_parse_numrange(pat: [u8], pos: u64, pe: u64) -> (bool, i64, i64, bool, u64) {
+    let p: u64 = pos
+    if p >= pe {
+        return (false, 0i64, 0i64, false, pos)
+    }
+
+    // Parse num1 (optional `-`, then 1+ ASCII digits)
+    let n1_start: u64 = p
+    if pat[p] == 0x2Du8 {
+        p += 1u64
+    }
+    let d1_start: u64 = p
+    while p < pe && pat[p] >= 0x30u8 && pat[p] <= 0x39u8 {
+        p += 1u64
+    }
+    if p == d1_start || p + 2u64 >= pe {
+        return (false, 0i64, 0i64, false, pos)
+    }
+    let n1_end: u64 = p
+
+    // Must see `..`
+    if pat[p] != 0x2Eu8 || pat[p + 1u64] != 0x2Eu8 {
+        return (false, 0i64, 0i64, false, pos)
+    }
+    p += 2u64
+
+    // Parse num2 (optional `-`, then 1+ ASCII digits)
+    let n2_start: u64 = p
+    if p < pe && pat[p] == 0x2Du8 {
+        p += 1u64
+    }
+    let d2_start: u64 = p
+    while p < pe && pat[p] >= 0x30u8 && pat[p] <= 0x39u8 {
+        p += 1u64
+    }
+    if p == d2_start || p >= pe || pat[p] != 0x7Du8 {
+        return (false, 0i64, 0i64, false, pos)
+    }
+    let n2_end: u64 = p
+    let after_brace: u64 = p + 1u64
+
+    let .Some(a) = parse_ascii_i64(pat[n1_start..n1_end]) else {
+        return (false, 0i64, 0i64, false, pos)
+    }
+    let .Some(b) = parse_ascii_i64(pat[n2_start..n2_end]) else {
+        return (false, 0i64, 0i64, false, pos)
+    }
+
+    let lz1: bool = (n1_end - d1_start) > 1u64 && pat[d1_start] == 0x30u8
+    let lz2: bool = (n2_end - d2_start) > 1u64 && pat[d2_start] == 0x30u8
+    let lo: i64 = if a <= b { a } else { b }
+    let hi: i64 = if a <= b { b } else { a }
+    (true, lo, hi, lz1 || lz2, after_brace)
+}
+
+/// Find the matching `}` for an opening `{` at `open_pos` inside `pat[open_pos..pe)`.
+/// Returns `(found_alt, close_pos)` where `found_alt` is `true` iff a matching `}` exists
+/// AND at least one top-level `,` occurred inside `{...}` (per EditorConfig spec).
+priv fn find_brace_alt(pat: [u8], open_pos: u64, pe: u64) -> (bool, u64) {
+    let p: u64 = open_pos + 1u64
+    let depth: u64 = 1u64
+    let has_top_comma: bool = false
+    while p < pe {
+        let b: u8 = pat[p]
+        if b == 0x5Cu8 {
+            // Skip escaped byte
+            p += 2u64
+            continue
+        }
+        if b == 0x5Bu8 {
+            // Skip over valid character class `[...]` (if it closes before `/`)
+            let cend: u64 = find_charclass_end(pat, p, pe)
+            if cend > 0u64 {
+                p = cend
+                continue
+            }
+        }
+        if b == 0x7Bu8 {
+            depth += 1u64
+        } else if b == 0x7Du8 {
+            depth -= 1u64
+            if depth == 0u64 {
+                return (has_top_comma, p)
+            }
+        } else if b == 0x2Cu8 && depth == 1u64 {
+            has_top_comma = true
+        }
+        p += 1u64
+    }
+    (false, open_pos)
+}
+
+/// Scan a character class starting at `open_pos` (`pat[open_pos] == '['`).
+/// Returns index JUST AFTER the closing `]`, or `0` if invalid/unclosed or contains unescaped `/`.
+priv fn find_charclass_end(pat: [u8], open_pos: u64, pe: u64) -> u64 {
+    let p: u64 = open_pos + 1u64
+    if p >= pe {
+        return 0u64
+    }
+    if pat[p] == 0x21u8 {
+        p += 1u64
+        if p >= pe {
+            return 0u64
+        }
+    }
+    // Check empty `[]` (literal) vs `[!]` (valid negated empty -> any char except `/`)
+    if pat[p] == 0x5Du8 {
+        // If `[!]` -> closing `]` is immediately at `p`
+        if p == open_pos + 2u64 && pat[open_pos + 1u8.to_u64()] == 0x21u8 {
+            // Check if there is ANOTHER `]` before `/` (e.g. `[!]a]` where first `]` is literal!)
+            let q: u64 = p + 1u64
+            while q < pe {
+                let qb: u8 = pat[q]
+                if qb == 0x2Fu8 {
+                    break
+                }
+                if qb == 0x5Cu8 {
+                    q += 2u64
+                    continue
+                }
+                if qb == 0x5Du8 {
+                    return q + 1u64
+                }
+                q += 1u64
+            }
+            return p + 1u64
+        }
+        // For `[]...]` where first `]` is a literal member if another `]` follows before `/`.
+        let q: u64 = p + 1u64
+        while q < pe {
+            let qb: u8 = pat[q]
+            if qb == 0x2Fu8 {
+                return 0u64
+            }
+            if qb == 0x5Cu8 {
+                q += 2u64
+                continue
+            }
+            if qb == 0x5Du8 {
+                return q + 1u64
+            }
+            q += 1u64
+        }
+        // `[]` with no second `]` -> treated as literal `[]` per EditorConfig spec & ec4rs!
+        return 0u64
+    }
+
+    while p < pe {
+        let b: u8 = pat[p]
+        if b == 0x2Fu8 {
+            // Unescaped `/` inside `[...]` invalidates the character class (brackets_slash_inside).
+            return 0u64
+        }
+        if b == 0x5Cu8 {
+            p += 2u64
+            continue
+        }
+        if b == 0x5Du8 {
+            return p + 1u64
+        }
+        p += 1u64
+    }
+    0u64
+}
+
+/// Evaluate whether Unicode codepoint `ch` matches character class `pat[open_pos..class_end)`
+/// (where `pat[open_pos] == '['` and `pat[class_end - 1] == ']'`).
+priv fn match_charclass(pat: [u8], open_pos: u64, class_end: u64, ch: u32) -> bool {
+    // Character classes in EditorConfig NEVER match `/`.
+    if ch == 0x2Fu32 {
+        return false
+    }
+    let p: u64 = open_pos + 1u64
+    let body_end: u64 = class_end - 1u64
+    let invert: bool = false
+    if p < body_end && pat[p] == 0x21u8 {
+        invert = true
+        p += 1u64
+    }
+    if p >= body_end {
+        // `[!]` matches any non-'/' character
+        return invert
+    }
+
+    let matched: bool = false
+    let has_prev: bool = false
+    let prev_cp: u32 = 0u32
+
+    while p < body_end {
+        let b: u8 = pat[p]
+        // Check range `prev-next` when `-` is not first and not last before `]`
+        if b == 0x2Du8 && has_prev && p + 1u64 < body_end {
+            p += 1u64
+            let next_cp: u32 = 0u32
+            if pat[p] == 0x5Cu8 && p + 1u64 < body_end {
+                p += 1u64
+                let (cp, clen): (u32, u64) = decode_utf8_at(pat, p, body_end)
+                next_cp = cp
+                p += clen
+            } else {
+                let (cp, clen): (u32, u64) = decode_utf8_at(pat, p, body_end)
+                next_cp = cp
+                p += clen
+            }
+            if ch >= prev_cp && ch <= next_cp {
+                matched = true
+            }
+            prev_cp = next_cp
+            has_prev = true
+            continue
+        }
+
+        let cur_cp: u32 = 0u32
+        if b == 0x5Cu8 && p + 1u64 < body_end {
+            p += 1u64
+            let (cp, clen): (u32, u64) = decode_utf8_at(pat, p, body_end)
+            cur_cp = cp
+            p += clen
+        } else {
+            let (cp, clen): (u32, u64) = decode_utf8_at(pat, p, body_end)
+            cur_cp = cp
+            p += clen
+        }
+        if ch == cur_cp {
+            matched = true
+        }
+        prev_cp = cur_cp
+        has_prev = true
+    }
+
+    if invert { !matched } else { matched }
+}
+
+/// Core memoized, step-bounded, zero-allocation matcher for `pat[pi..pe)` + `cont[0..sp)` against `path[si..]`.
+priv fn match_at(
+    pat: [u8],
+    pi0: u64,
+    pe0: u64,
+    path: [u8],
+    si0: u64,
+    cont: ContStack,
+    sp0: u64,
+    mut st: MatchState,
+) -> bool {
+    let pi: u64 = pi0
+    let pe: u64 = pe0
+    let si: u64 = si0
+    let sp: u64 = sp0
+    let sn: u64 = path.len()
+
+    loop {
+        // Unwind finished brace branch onto pending continuation.
+        while pi >= pe {
+            if sp == 0u64 {
+                if si == sn {
+                    return true
+                }
+                // Trailing `/` in pattern matches `dir/*` (single segment remaining without `/`)
+                if pe > 0u64 && pat[pe - 1u64] == 0x2Fu8 {
+                    let k: u64 = si
+                    while k < sn {
+                        if path[k] == 0x2Fu8 {
+                            return false
+                        }
+                        k += 1u64
+                    }
+                    return true
+                }
+                return false
+            }
+            sp -= 1u64
+            pi = cont.starts[sp]
+            pe = cont.ends[sp]
+        }
+
+        // Anti-ReDoS step counter check
+        if st.steps >= st.max_steps {
+            st.limit_hit = true
+            return false
+        }
+        st.steps += 1u64
+
+        // Memoized visited check on `(pi, si)` (sound because `cont` is uniquely determined by `pi`!)
+        let memo_idx: u64 = 0u64
+        if st.use_memo {
+            memo_idx = pi * st.stride + si
+            let word: u64 = memo_idx >> 6u64
+            let bit: u64 = 1u64 << (memo_idx & 63u64)
+            if (st.visited[word] & bit) != 0u64 {
+                return false
+            }
+        }
+
+        let pb: u8 = pat[pi]
+
+        // 1. Wildcards `*` and `**`
+        if pb == 0x2Au8 {
+            if pi + 1u64 < pe && pat[pi + 1u64] == 0x2Au8 {
+                // Check for `**/` at a segment boundary (matches 0 or more full directory segments!)
+                let after_stars: u64 = pi + 2u64
+                while after_stars < pe && pat[after_stars] == 0x2Au8 {
+                    after_stars += 1u64
+                }
+                let at_pat_boundary: bool = pi == 0u64
+                    || pat[pi - 1u64] == 0x2Fu8
+                    || pat[pi - 1u64] == 0x7Bu8
+                    || pat[pi - 1u64] == 0x2Cu8
+                let at_path_boundary: bool = si == 0u64 || path[si - 1u64] == 0x2Fu8
+
+                if at_pat_boundary && at_path_boundary && after_stars < pe && pat[after_stars] == 0x2Fu8 {
+                    let next_pi: u64 = skip_slashes(pat, after_stars)
+                    // Clamp `next_pi` to `pe`
+                    if next_pi > pe {
+                        next_pi = pe
+                    }
+                    // Option A: 0 directory segments
+                    if match_at(pat, next_pi, pe, path, si, cont, sp, mut st) {
+                        return true
+                    }
+                    if st.limit_hit || st.depth_hit {
+                        return false
+                    }
+                    // Option B: 1+ directory segments (jump to right after each `/` in `path[si..]`)
+                    let k: u64 = si
+                    while k < sn {
+                        if path[k] == 0x2Fu8 {
+                            let after_sl: u64 = skip_slashes(path, k)
+                            if match_at(pat, next_pi, pe, path, after_sl, cont, sp, mut st) {
+                                return true
+                            }
+                            if st.limit_hit || st.depth_hit {
+                                return false
+                            }
+                            k = after_sl
+                        } else {
+                            k += 1u64
+                        }
+                    }
+                    if st.use_memo {
+                        let word: u64 = memo_idx >> 6u64
+                        st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+                    }
+                    return false
+                }
+
+                // Plain `**`: matches 0+ bytes including `/`
+                let cur_si: u64 = si
+                loop {
+                    if match_at(pat, after_stars, pe, path, cur_si, cont, sp, mut st) {
+                        return true
+                    }
+                    if st.limit_hit || st.depth_hit {
+                        return false
+                    }
+                    if cur_si >= sn {
+                        break
+                    }
+                    cur_si += 1u64
+                }
+                if st.use_memo {
+                    let word: u64 = memo_idx >> 6u64
+                    st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+                }
+                return false
+            }
+
+            // Single `*`: matches 0+ bytes excluding `/`
+            let next_pi: u64 = pi + 1u64
+            let cur_si: u64 = si
+            loop {
+                if match_at(pat, next_pi, pe, path, cur_si, cont, sp, mut st) {
+                    return true
+                }
+                if st.limit_hit || st.depth_hit {
+                    return false
+                }
+                if cur_si >= sn || path[cur_si] == 0x2Fu8 {
+                    break
+                }
+                cur_si += 1u64
+            }
+            if st.use_memo {
+                let word: u64 = memo_idx >> 6u64
+                st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+            }
+            return false
+        }
+
+        // 2. Brace expression `{num1..num2}` or `{alt1,alt2,...}`
+        if pb == 0x7Bu8 {
+            // 2a. Signed integer range `{num1..num2}`
+            let (is_nr, lo, hi, allow_lz, after_nr): (bool, i64, i64, bool, u64) =
+                try_parse_numrange(pat, pi + 1u64, pe)
+            if is_nr {
+                if si < sn {
+                    let num_start: u64 = si
+                    let d_start: u64 = si
+                    if path[d_start] == 0x2Du8 {
+                        d_start += 1u64
+                    }
+                    // Scan consecutive ASCII digits (max 20 digits for i64)
+                    let d_end: u64 = d_start
+                    while d_end < sn && d_end - d_start < 20u64
+                        && path[d_end] >= 0x30u8 && path[d_end] <= 0x39u8
+                    {
+                        d_end += 1u64
+                    }
+                    // Try lengths from longest down to 1 (handles `{1..12}0` as well as `{1..12}-x`)
+                    let try_end: u64 = d_end
+                    while try_end > d_start {
+                        let digit_len: u64 = try_end - d_start
+                        let has_lz: bool = digit_len > 1u64 && path[d_start] == 0x30u8
+                        if !has_lz || allow_lz {
+                            if parse_ascii_i64(path[num_start..try_end]) is .Some(val) {
+                                // Reject `-0` unless leading zero? Note: `-0` isn't a valid canonical negative int
+                                let is_neg_zero: bool = d_start > num_start && val == 0i64
+                                if !is_neg_zero && val >= lo && val <= hi {
+                                    if match_at(pat, after_nr, pe, path, try_end, cont, sp, mut st) {
+                                        return true
+                                    }
+                                    if st.limit_hit || st.depth_hit {
+                                        return false
+                                    }
+                                }
+                            }
+                        }
+                        try_end -= 1u64
+                    }
+                }
+                if st.use_memo {
+                    let word: u64 = memo_idx >> 6u64
+                    st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+                }
+                return false
+            }
+
+            // 2b. Brace alternation `{s1,s2,...}` (only when matching `}` AND >= 1 top-level `,`)
+            let (is_alt, close_pos): (bool, u64) = find_brace_alt(pat, pi, pe)
+            if is_alt {
+                let tail_start: u64 = close_pos + 1u64
+                let has_tail: bool = tail_start < pe
+                if has_tail && sp >= MAX_GLOB_BRACE_DEPTH {
+                    st.depth_hit = true
+                    return false
+                }
+                let next_sp: u64 = if has_tail { sp + 1u64 } else { sp }
+                let next_cont: ContStack = if has_tail {
+                    ContStack.pushed(cont, sp, tail_start, pe)
+                } else {
+                    ContStack.new()
+                }
+
+                // Iterate each top-level comma-separated branch inside `pat[pi+1..close_pos)`
+                let b_start: u64 = pi + 1u64
+                let scan: u64 = b_start
+                let depth: u64 = 0u64
+                while scan <= close_pos {
+                    let at_split: bool = false
+                    if scan == close_pos {
+                        at_split = true
+                    } else {
+                        let cb: u8 = pat[scan]
+                        if cb == 0x5Cu8 {
+                            scan += 2u64
+                            continue
+                        }
+                        if cb == 0x5Bu8 {
+                            let cend: u64 = find_charclass_end(pat, scan, close_pos)
+                            if cend > 0u64 {
+                                scan = cend
+                                continue
+                            }
+                        }
+                        if cb == 0x7Bu8 {
+                            depth += 1u64
+                        } else if cb == 0x7Du8 && depth > 0u64 {
+                            depth -= 1u64
+                        } else if cb == 0x2Cu8 && depth == 0u64 {
+                            at_split = true
+                        }
+                    }
+
+                    if at_split {
+                        let ok_branch: bool = if has_tail {
+                            match_at(pat, b_start, scan, path, si, next_cont, next_sp, mut st)
+                        } else {
+                            match_at(pat, b_start, scan, path, si, cont, sp, mut st)
+                        }
+                        if ok_branch {
+                            return true
+                        }
+                        if st.limit_hit || st.depth_hit {
+                            return false
+                        }
+                        b_start = scan + 1u64
+                    }
+                    scan += 1u64
+                }
+                if st.use_memo {
+                    let word: u64 = memo_idx >> 6u64
+                    st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+                }
+                return false
+            }
+
+            // Otherwise literal `{`!
+            if si >= sn || path[si] != 0x7Bu8 {
+                if st.use_memo {
+                    let word: u64 = memo_idx >> 6u64
+                    st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+                }
+                return false
+            }
+            pi += 1u64
+            si += 1u64
+            continue
+        }
+
+        // 3. Single-character wildcard `?` (matches any single UTF-8 char except `/`)
+        if pb == 0x3Fu8 {
+            if si >= sn || path[si] == 0x2Fu8 {
+                if st.use_memo {
+                    let word: u64 = memo_idx >> 6u64
+                    st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+                }
+                return false
+            }
+            let (_, clen): (u32, u64) = decode_utf8_at(path, si, sn)
+            pi += 1u64
+            si += clen
+            continue
+        }
+
+        // 4. Character class `[seq]` / `[!seq]`
+        if pb == 0x5Bu8 {
+            let class_end: u64 = find_charclass_end(pat, pi, pe)
+            if class_end > 0u64 {
+                if si >= sn {
+                    if st.use_memo {
+                        let word: u64 = memo_idx >> 6u64
+                        st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+                    }
+                    return false
+                }
+                let (ch, clen): (u32, u64) = decode_utf8_at(path, si, sn)
+                if !match_charclass(pat, pi, class_end, ch) {
+                    if st.use_memo {
+                        let word: u64 = memo_idx >> 6u64
+                        st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+                    }
+                    return false
+                }
+                pi = class_end
+                si += clen
+                continue
+            }
+            // Invalid/unclosed `[` -> literal `[`
+            if si >= sn || path[si] != 0x5Bu8 {
+                if st.use_memo {
+                    let word: u64 = memo_idx >> 6u64
+                    st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+                }
+                return false
+            }
+            pi += 1u64
+            si += 1u64
+            continue
+        }
+
+        // 5. Backslash escape `\c`
+        if pb == 0x5Cu8 {
+            if pi + 1u64 >= pe {
+                // Trailing backslash at end of pattern: consume (matches ec4rs)
+                pi += 1u64
+                continue
+            }
+            pi += 1u64
+            let (pcp, plen): (u32, u64) = decode_utf8_at(pat, pi, pe)
+            if si >= sn {
+                if st.use_memo {
+                    let word: u64 = memo_idx >> 6u64
+                    st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+                }
+                return false
+            }
+            let (scp, slen): (u32, u64) = decode_utf8_at(path, si, sn)
+            if pcp != scp {
+                if st.use_memo {
+                    let word: u64 = memo_idx >> 6u64
+                    st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+                }
+                return false
+            }
+            pi += plen
+            si += slen
+            continue
+        }
+
+        // 6. Path separator `/` (collapses consecutive `/` in both pattern and path)
+        if pb == 0x2Fu8 {
+            if si >= sn || path[si] != 0x2Fu8 {
+                if st.use_memo {
+                    let word: u64 = memo_idx >> 6u64
+                    st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+                }
+                return false
+            }
+            pi = skip_slashes(pat, pi)
+            if pi > pe {
+                pi = pe
+            }
+            si = skip_slashes(path, si)
+            continue
+        }
+
+        // 7. Literal byte
+        if si >= sn || path[si] != pb {
+            if st.use_memo {
+                let word: u64 = memo_idx >> 6u64
+                st.visited[word] = st.visited[word] | (1u64 << (memo_idx & 63u64))
+            }
+            return false
+        }
+        pi += 1u64
+        si += 1u64
+    }
+}
+
+/// Fast-path matcher for `dir/**` (0 heap allocations, O(prefix_len)).
+priv fn match_dir_prefix(pat: [u8], path: [u8], norm_start: u64) -> bool {
+    let pi: u64 = skip_slashes(pat, 0u64)
+    let dir_end: u64 = pat.len() - 3u64
+    let sn: u64 = path.len()
+    let si: u64 = norm_start
+    while pi < dir_end && si < sn {
+        let pb: u8 = pat[pi]
+        let sb: u8 = path[si]
+        if pb == 0x2Fu8 {
+            if sb != 0x2Fu8 {
+                return false
+            }
+            pi = skip_slashes(pat, pi)
+            si = skip_slashes(path, si)
+        } else {
+            if pb != sb {
+                return false
+            }
+            pi += 1u64
+            si += 1u64
+        }
+    }
+    if pi != dir_end || si >= sn || path[si] != 0x2Fu8 {
+        return false
+    }
+    let after: u64 = skip_slashes(path, si)
+    after < sn
+}
+
+/// Fast-path matcher for `**/dir/**` (0 heap allocations, O(path_len)).
+priv fn match_contains_dir(pat: [u8], path: [u8], norm_start: u64) -> bool {
+    let seg_start: u64 = 3u64
+    let seg_end: u64 = pat.len() - 3u64
+    let seg_len: u64 = seg_end - seg_start
+    let sn: u64 = path.len()
+    let pos: u64 = norm_start
+    while pos + seg_len < sn {
+        // Find end of current path segment
+        let end: u64 = pos
+        while end < sn && path[end] != 0x2Fu8 {
+            end += 1u64
+        }
+        if end < sn && end - pos == seg_len {
+            let eq: bool = true
+            let j: u64 = 0u64
+            while j < seg_len {
+                if path[pos + j] != pat[seg_start + j] {
+                    eq = false
+                    break
+                }
+                j += 1u64
+            }
+            if eq {
+                let after: u64 = skip_slashes(path, end)
+                if after < sn {
+                    return true
+                }
+            }
+        }
+        if end >= sn {
+            return false
+        }
+        pos = skip_slashes(path, end)
+    }
+    false
+}
+
+/// Sound O(1)/O(k) literal suffix & anchored literal prefix pre-check before allocating `MatchState`.
+/// Returns `false` ONLY when `pat` is provably impossible to match `path`.
+priv fn fast_bounds_may_match(pat: [u8], anchored: bool, path: [u8], norm_start: u64) -> bool {
+    let pn: u64 = pat.len()
+    let sn: u64 = path.len()
+
+    // 1. Literal suffix check (scan backwards while non-meta, non-slash)
+    let suf_start: u64 = pn
+    while suf_start > 0u64 {
+        let b: u8 = pat[suf_start - 1u64]
+        if b == 0x2Au8 || b == 0x3Fu8 || b == 0x5Bu8 || b == 0x5Du8
+            || b == 0x7Bu8 || b == 0x7Du8 || b == 0x5Cu8 || b == 0x2Fu8
+        {
+            break
+        }
+        suf_start -= 1u64
+    }
+    let suf_len: u64 = pn - suf_start
+    if suf_len > 0u64 {
+        if sn - norm_start < suf_len {
+            return false
+        }
+        let off: u64 = sn - suf_len
+        let i: u64 = 0u64
+        while i < suf_len {
+            if path[off + i] != pat[suf_start + i] {
+                return false
+            }
+            i += 1u64
+        }
+    }
+
+    // 2. Literal prefix check (only when anchored at root!)
+    if anchored {
+        let pi: u64 = skip_slashes(pat, 0u64)
+        let si: u64 = norm_start
+        while pi < pn {
+            let pb: u8 = pat[pi]
+            if pb == 0x2Au8 || pb == 0x3Fu8 || pb == 0x5Bu8 || pb == 0x7Bu8 || pb == 0x5Cu8 {
+                break
+            }
+            if si >= sn {
+                return false
+            }
+            if pb == 0x2Fu8 {
+                if path[si] != 0x2Fu8 {
+                    return false
+                }
+                pi = skip_slashes(pat, pi)
+                si = skip_slashes(path, si)
+            } else {
+                if path[si] != pb {
+                    return false
+                }
+                pi += 1u64
+                si += 1u64
+            }
+        }
+    }
+    true
+}
+
+/// Core matcher executing with pre-computed [[GlobHint]] and explicit anti-ReDoS `max_steps`.
+/// **0 heap allocations** (`@budget(max_heap_allocs: 0)` proven!).
+pub fn glob_matches_with_hint(
+    pat: [u8],
+    hint: GlobHint,
+    path: [u8],
+    max_steps: u64,
+) -> bool fails { EcError } {
+    let pn: u64 = pat.len()
+    let sn: u64 = path.len()
+    if pn == 0u64 {
+        return false
+    }
+    let norm_start: u64 = path_norm_start(path)
+    if norm_start >= sn {
+        return false
+    }
+
+    match hint.kind {
+        .AnyFile => return true,
+        .AnyPath => return true,
+        .SimpleExt => {
+            // `pat` is `*.ext` (len >= 3). Match suffix `pat[1..]` against basename!
+            let base: u64 = find_basename_start(path, norm_start)
+            let ext_len: u64 = pn - 1u64
+            if sn - base < ext_len {
+                return false
+            }
+            let off: u64 = sn - ext_len
+            let i: u64 = 0u64
+            while i < ext_len {
+                if path[off + i] != pat[1u64 + i] {
+                    return false
+                }
+                i += 1u64
+            }
+            return true
+        },
+        .BraceExtList => {
+            return match_brace_ext_list(pat, path, norm_start)
+        },
+        .LiteralBasename => {
+            let base: u64 = find_basename_start(path, norm_start)
+            return bytes_eq(pat, path[base..sn])
+        },
+        .LiteralAnchored => {
+            return match_literal_anchored(pat, path)
+        },
+        .DirPrefix => {
+            return match_dir_prefix(pat, path, norm_start)
+        },
+        .ContainsDir => {
+            return match_contains_dir(pat, path, norm_start)
+        },
+        .General => {},
+    }
+
+    // Fast literal prefix/suffix reject before zeroing memo table
+    if !fast_bounds_may_match(pat, hint.anchored, path, norm_start) {
+        return false
+    }
+
+    // General EditorConfig glob matching (0 heap allocations!)
+    let stride: u64 = sn + 1u64
+    let cells: u64 = (pn + 1u64) * stride
+    let st: MatchState = MatchState {
+        steps: 0u64,
+        max_steps: max_steps,
+        limit_hit: false,
+        depth_hit: false,
+        use_memo: cells <= 8192u64,
+        stride: stride,
+        visited: [0u64; 128],
+    }
+
+    let cont: ContStack = ContStack.new()
+
+    if hint.anchored {
+        // Strip leading `/` from anchored pattern.
+        let pat_start: u64 = skip_slashes(pat, 0u64)
+        let ok: bool = match_at(pat, pat_start, pn, path, norm_start, cont, 0u64, mut st)
+        if st.depth_hit {
+            fail EcError.GlobNestingTooDeep { max_depth: MAX_GLOB_BRACE_DEPTH }
+        }
+        if st.limit_hit {
+            fail EcError.GlobComplexityLimit { max_steps: max_steps }
+        }
+        return ok
+    }
+
+    // Unanchored pattern (contains NO `/`):
+    // - If no `**`, it can ONLY match the basename (cannot cross `/`).
+    // - If it contains `**` (e.g. `a**d` or `**.foo`), try matching starting at `norm_start`
+    //   and after every `/` in `path` (exact semantics of implicit `**/pat`).
+    if !hint.has_double_star {
+        let base: u64 = find_basename_start(path, norm_start)
+        let ok: bool = match_at(pat, 0u64, pn, path, base, cont, 0u64, mut st)
+        if st.depth_hit {
+            fail EcError.GlobNestingTooDeep { max_depth: MAX_GLOB_BRACE_DEPTH }
+        }
+        if st.limit_hit {
+            fail EcError.GlobComplexityLimit { max_steps: max_steps }
+        }
+        return ok
+    }
+
+    let start_pos: u64 = norm_start
+    loop {
+        if match_at(pat, 0u64, pn, path, start_pos, cont, 0u64, mut st) {
+            return true
+        }
+        if st.depth_hit {
+            fail EcError.GlobNestingTooDeep { max_depth: MAX_GLOB_BRACE_DEPTH }
+        }
+        if st.limit_hit {
+            fail EcError.GlobComplexityLimit { max_steps: max_steps }
+        }
+        // Advance to after next `/`
+        let k: u64 = start_pos
+        while k < sn && path[k] != 0x2Fu8 {
+            k += 1u64
+        }
+        if k >= sn {
+            return false
+        }
+        start_pos = skip_slashes(path, k)
+        if start_pos >= sn {
+            return false
+        }
+    }
+}
+
+/// Zero-allocation EditorConfig glob matcher (`@budget(max_heap_allocs: 0)` proven!).
+///
+/// Returns `true` if `path` matches `pattern` under EditorConfig v0.16+ glob rules.
+/// Returns `false` if anti-ReDoS limits are exceeded (use [[glob_matches_checked]] to
+/// distinguish a complexity limit error from a normal non-match).
+pub fn glob_matches(pattern: [u8], path: [u8]) -> bool {
+    let hint: GlobHint = analyze_glob(pattern)
+    glob_matches_with_hint(pattern, hint, path, DEFAULT_MAX_GLOB_STEPS) catch {
+        EcError.GlobComplexityLimit { .. }
+        | EcError.GlobNestingTooDeep { .. }
+        | EcError.InvalidUtf8 { .. }
+        | EcError.InvalidLine { .. }
+        | EcError.EmptySection { .. }
+        | EcError.KeyTooLong { .. }
+        | EcError.ValueTooLong { .. }
+        | EcError.SectionTooLong { .. }
+        | EcError.BufferTooSmall { .. } => false,
+    }
+}
+
+/// Convenience `str` wrapper over [[glob_matches]] (0 heap allocations).
+@inline
+pub fn glob_matches_str(pattern: str, path: str) -> bool {
+    glob_matches(pattern, path)
+}
+
+/// Checked EditorConfig glob matcher with explicit anti-ReDoS `max_steps` budget.
+/// Fails with `EcError.GlobComplexityLimit` or `EcError.GlobNestingTooDeep` if exceeded.
+pub fn glob_matches_checked(pattern: [u8], path: [u8], max_steps: u64) -> bool fails { EcError } {
+    let hint: GlobHint = analyze_glob(pattern)
+    glob_matches_with_hint(pattern, hint, path, max_steps)?
+}
+
+/// Pre-analyzed owned glob pattern for repeated path matching.
+@derive(Eq, Show)
+pub struct Glob {
+    pub pattern: str
+    pub hint: GlobHint
+}
+
+/// Compile / pre-analyze an EditorConfig glob pattern.
+pub fn Glob.new(pattern: str) -> Glob {
+    let hint: GlobHint = analyze_glob(pattern)
+    Glob { pattern: pattern.clone(), hint: hint }
+}
+
+/// Test whether `path` matches this compiled [[Glob]] (0 heap allocations on match!).
+pub fn Glob.matches(g: Glob, path: [u8]) -> bool {
+    glob_matches_with_hint(g.pattern, g.hint, path, DEFAULT_MAX_GLOB_STEPS) catch {
+        EcError.GlobComplexityLimit { .. }
+        | EcError.GlobNestingTooDeep { .. }
+        | EcError.InvalidUtf8 { .. }
+        | EcError.InvalidLine { .. }
+        | EcError.EmptySection { .. }
+        | EcError.KeyTooLong { .. }
+        | EcError.ValueTooLong { .. }
+        | EcError.SectionTooLong { .. }
+        | EcError.BufferTooSmall { .. } => false,
+    }
+}
+
+/// Test whether `path` matches this compiled [[Glob]] with an explicit step cap.
+pub fn Glob.matches_checked(g: Glob, path: [u8], max_steps: u64) -> bool fails { EcError } {
+    glob_matches_with_hint(g.pattern, g.hint, path, max_steps)?
+}

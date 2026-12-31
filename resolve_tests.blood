@@ -1,0 +1,275 @@
+/// Comprehensive tests for EditorConfig standard properties, `unset`, official fallbacks,
+/// multi-file `EditorConfigResolver` hierarchy (`root = true`), and `EditorConfigWriter`.
+namespace editorconfig
+
+test "properties_all_standard_and_case_insensitivity" {
+    let cfg: str = "root = true\n[*]\nINDENT_STYLE = SPACE\nIndent_Size = 2\nTab_Width = 4\nEnd_Of_Line = CRLF\nCHARSET = UTF-8-BOM\nTrim_Trailing_Whitespace = TRUE\nInsert_Final_Newline = FALSE\nMax_Line_Length = 100\nSpelling_Language = en-US\nMyCustomProp = KeepCaseVal\n"
+    let r: EditorConfigResolver = EditorConfigResolver.new()
+    r.add_config("", cfg)?
+    let p: ResolvedProperties = r.resolve("src/lib.blood")?
+
+    assert p.indent_style() == .Some(.Space)
+    assert p.indent_size() == .Some(.Spaces { width: 2u32 })
+    assert p.tab_width() == .Some(4u32)
+    assert p.end_of_line() == .Some(.CrLf)
+    assert p.charset() == .Some(.Utf8Bom)
+    assert p.trim_trailing_whitespace() == .Some(true)
+    assert p.insert_final_newline() == .Some(false)
+    assert p.max_line_length() == .Some(.Columns { count: 100u32 })
+    assert p.spelling_language == .Some("en-US")
+
+    // Custom property preserves key & value casing, yet looks up case-insensitively!
+    assert p.get_custom("mycustomprop") == .Some("KeepCaseVal")
+    assert p.get_custom("MYCUSTOMPROP") == .Some("KeepCaseVal")
+    let .Some(ce) = p.get_custom_entry("mycustomprop") else { assert false; return }
+    assert ce.key == "MyCustomProp"
+    assert ce.value == "KeepCaseVal"
+    assert !ce.is_unset
+
+    // Spelling language validator
+    assert is_valid_spelling_language("en")
+    assert is_valid_spelling_language("en-US")
+    assert is_valid_spelling_language("pt-BR")
+    assert is_valid_spelling_language("zh-Hans-CN")
+    assert !is_valid_spelling_language("unset")
+    assert !is_valid_spelling_language("1")
+    assert !is_valid_spelling_language("en-")
+}
+
+test "properties_all_charsets_eols_and_max_line_off" {
+    let cfg: str = "[*.a]\ncharset = latin1\nend_of_line = cr\nmax_line_length = off\n[*.b]\ncharset = utf-16be\nend_of_line = lf\n[*.c]\ncharset = utf-16le\n[*.d]\ncharset = utf-8\n"
+    let pa: StandardProps = resolve_in_single_config(cfg, "x.a")?
+    assert pa.charset() == .Some(.Latin1)
+    assert pa.end_of_line() == .Some(.Cr)
+    assert pa.max_line_length() == .Some(.Off)
+
+    let pb: StandardProps = resolve_in_single_config(cfg, "x.b")?
+    assert pb.charset() == .Some(.Utf16Be)
+    assert pb.end_of_line() == .Some(.Lf)
+
+    let pc: StandardProps = resolve_in_single_config(cfg, "x.c")?
+    assert pc.charset() == .Some(.Utf16Le)
+
+    let pd: StandardProps = resolve_in_single_config(cfg, "x.d")?
+    assert pd.charset() == .Some(.Utf8)
+}
+
+test "properties_official_fallbacks_matrix" {
+    // 1. indent_style = space, indent_size = 2, tab_width absent -> tab_width = 2
+    let p1: StandardProps = resolve_in_single_config("[*]\nindent_style = space\nindent_size = 2\n", "a.rs")?
+    assert p1.indent_size() == .Some(.Spaces { width: 2u32 })
+    assert p1.tab_width() == .Some(2u32)
+
+    // 2. indent_style = tab, indent_size absent, tab_width absent -> indent_size = tab, tab_width absent
+    let p2: StandardProps = resolve_in_single_config("[*]\nindent_style = tab\n", "Makefile")?
+    assert p2.indent_style() == .Some(.Tab)
+    assert p2.indent_size() == .Some(.Tab)
+    assert p2.tab_width().is_none()
+
+    // 3. indent_style = tab, indent_size absent, tab_width = 4 -> indent_size = 4, tab_width = 4
+    let p3: StandardProps = resolve_in_single_config("[*]\nindent_style = tab\ntab_width = 4\n", "a.go")?
+    assert p3.indent_size() == .Some(.Spaces { width: 4u32 })
+    assert p3.tab_width() == .Some(4u32)
+
+    // 4. indent_size = tab, tab_width = 8 -> indent_size = 8, tab_width = 8
+    let p4: StandardProps = resolve_in_single_config("[*]\nindent_size = tab\ntab_width = 8\n", "a.c")?
+    assert p4.indent_size() == .Some(.Spaces { width: 8u32 })
+    assert p4.tab_width() == .Some(8u32)
+
+    // 5. indent_size = tab, tab_width absent -> indent_size = tab, tab_width absent
+    let p5: StandardProps = resolve_in_single_config("[*]\nindent_size = tab\n", "a.c")?
+    assert p5.indent_size() == .Some(.Tab)
+    assert p5.tab_width().is_none()
+
+    // 6. Explicit tab_width = 8 NOT overwritten by indent_size = 2
+    let p6: StandardProps = resolve_in_single_config("[*]\nindent_style = space\nindent_size = 2\ntab_width = 8\n", "a.ts")?
+    assert p6.indent_size() == .Some(.Spaces { width: 2u32 })
+    assert p6.tab_width() == .Some(8u32)
+
+    // 7. Explicit `unset` blocks fallbacks!
+    let p7: StandardProps = resolve_in_single_config("[*]\nindent_style = space\nindent_size = 4\ntab_width = unset\n", "a.rs")?
+    assert p7.indent_size() == .Some(.Spaces { width: 4u32 })
+    assert p7.tab_width().is_none()
+    assert p7.tab_width_state().is_unset()
+
+    let p8: StandardProps = resolve_in_single_config("[*]\nindent_style = tab\nindent_size = unset\n", "a.rs")?
+    assert p8.indent_style() == .Some(.Tab)
+    assert p8.indent_size().is_none()
+    assert p8.indent_size_state().is_unset()
+}
+
+test "resolver_multi_file_cascade_and_root_boundary" {
+    let r: EditorConfigResolver = EditorConfigResolver.new()
+
+    // Register out of order to verify depth sorting!
+    // Nested workspace with `root = true` stops inheritance from repo root!
+    r.add_config(
+        "isolated",
+        "root = true\n[*]\nindent_style = tab\ntab_width = 8\n",
+    )?
+    // Child directory WITHOUT `root = true` inherits from repo root and overrides selectively
+    r.add_config(
+        "packages/web",
+        "[*.{ts,tsx}]\nindent_size = 2\nmax_line_length = unset\nWebBanner = KeepMe\n",
+    )?
+    // Repo root
+    r.add_config(
+        "",
+        "root = true\n[*]\nindent_style = space\nindent_size = 4\nend_of_line = lf\ncharset = utf-8\ntrim_trailing_whitespace = true\ninsert_final_newline = true\nmax_line_length = 100\nTeamTag = RootTeam\n",
+    )?
+
+    // 1. packages/web/src/App.tsx inherits root (end_of_line=lf, charset=utf-8, TeamTag) + overrides indent_size=2 + unsets max_line_length!
+    let web: ResolvedProperties = r.resolve("packages/web/src/App.tsx")?
+    assert web.indent_style() == .Some(.Space)
+    assert web.indent_size() == .Some(.Spaces { width: 2u32 })
+    assert web.tab_width() == .Some(2u32)
+    assert web.end_of_line() == .Some(.Lf)
+    assert web.charset() == .Some(.Utf8)
+    assert web.trim_trailing_whitespace() == .Some(true)
+    assert web.insert_final_newline() == .Some(true)
+    assert web.max_line_length().is_none()
+    assert web.standard.max_line_length_state().is_unset()
+    assert web.get_custom("teamtag") == .Some("RootTeam")
+    assert web.get_custom("webbanner") == .Some("KeepMe")
+
+    // 2. Directory boundary check: `packages/web-extra/App.tsx` MUST NOT match `packages/web`!
+    let extra: ResolvedProperties = r.resolve("packages/web-extra/App.tsx")?
+    assert extra.indent_size() == .Some(.Spaces { width: 4u32 })
+    assert extra.max_line_length() == .Some(.Columns { count: 100u32 })
+    assert extra.get_custom("webbanner").is_none()
+
+    // 3. `isolated/src/main.c` stops at `isolated/.editorconfig` (`root = true`) -> NO repo root props!
+    let iso: ResolvedProperties = r.resolve("isolated/src/main.c")?
+    assert iso.indent_style() == .Some(.Tab)
+    assert iso.indent_size() == .Some(.Spaces { width: 8u32 })
+    assert iso.tab_width() == .Some(8u32)
+    assert iso.end_of_line().is_none()
+    assert iso.charset().is_none()
+    assert iso.max_line_length().is_none()
+    assert iso.get_custom("teamtag").is_none()
+}
+
+test "resolver_child_unset_overrides_parent_custom_and_spelling" {
+    let r: EditorConfigResolver = EditorConfigResolver.new()
+    r.add_config("", "root = true\n[*]\nspelling_language = en-US\nX-Lint = strict\n")?
+    r.add_config("vendor", "[*]\nspelling_language = unset\nx-lint = unset\n")?
+
+    let root_p: ResolvedProperties = r.resolve("src/app.rs")?
+    assert root_p.spelling_language == .Some("en-US")
+    assert root_p.get_custom("x-lint") == .Some("strict")
+
+    let vend_p: ResolvedProperties = r.resolve("vendor/third.rs")?
+    assert vend_p.spelling_language.is_none()
+    assert vend_p.spelling_language_unset
+    assert vend_p.get_custom("x-lint").is_none()
+}
+
+test "writer_canonical_roundtrip_ec4rs_compatible" {
+    let w: EditorConfigWriter = EditorConfigWriter.new()
+    w.comment("Generated by Blood editorconfig")
+    w.root(true)
+    w.section("*")
+    w.indent_style(.Space)
+    w.indent_size(.Spaces { width: 4u32 })
+    w.end_of_line(.Lf)
+    w.charset(.Utf8)
+    w.trim_trailing_whitespace(true)
+    w.insert_final_newline(true)
+    w.max_line_length(.Columns { count: 100u32 })
+    w.spelling_language("en-US")
+    w.pair("CustomRule", "Enabled")
+
+    w.section("Makefile")
+    w.indent_style(.Tab)
+    w.indent_size(.Tab)
+    w.tab_width(8u32)
+    w.unset("max_line_length")
+
+    let text: str = w.finish()
+
+    // Must parse strictly under `ParseOptions.ec4rs()` (100% ec4rs 1.2.0 compatible!)
+    let doc: EcDocument = parse_with(text, ParseOptions.ec4rs())?
+    assert doc.is_root
+    assert doc.sections.len() == 2u64
+
+    // Canonical rewrite via `write_document` also parses strictly under `ParseOptions.ec4rs()`
+    let rewritten: str = write_document(doc)
+    let doc2: EcDocument = parse_with(rewritten, ParseOptions.ec4rs())?
+    assert doc2.is_root
+    assert doc2.sections.len() == 2u64
+
+    let r: EditorConfigResolver = EditorConfigResolver.with_options(ParseOptions.ec4rs())
+    r.add_config("", rewritten)?
+    let p_rs: ResolvedProperties = r.resolve("src/main.rs")?
+    assert p_rs.indent_style() == .Some(.Space)
+    assert p_rs.indent_size() == .Some(.Spaces { width: 4u32 })
+    assert p_rs.tab_width() == .Some(4u32)
+    assert p_rs.max_line_length() == .Some(.Columns { count: 100u32 })
+    assert p_rs.spelling_language == .Some("en-US")
+    assert p_rs.get_custom("customrule") == .Some("Enabled")
+
+    let p_mk: ResolvedProperties = r.resolve("Makefile")?
+    assert p_mk.indent_style() == .Some(.Tab)
+    assert p_mk.indent_size() == .Some(.Spaces { width: 8u32 })
+    assert p_mk.tab_width() == .Some(8u32)
+    assert p_mk.max_line_length().is_none()
+}
+
+test "resolver_deep_three_level_monorepo_cascade" {
+    let r: EditorConfigResolver = EditorConfigResolver.new()
+    r.add_config("", "root = true\n[*]\nindent_style = space\nindent_size = 4\nend_of_line = lf\ncharset = utf-8\nmax_line_length = 120\n")?
+    r.add_config("packages", "[*.{ts,tsx}]\nindent_size = 2\nmax_line_length = 100\n")?
+    r.add_config("packages/web", "[src/components/**]\nmax_line_length = 80\ntrim_trailing_whitespace = true\n")?
+
+    let p: ResolvedProperties = r.resolve("packages/web/src/components/Button.tsx")?
+    let ps: StandardProps = r.resolve_standard("packages/web/src/components/Button.tsx")?
+    assert p.standard == ps
+    assert p.indent_style() == .Some(.Space)
+    assert p.indent_size() == .Some(.Spaces { width: 2u32 })
+    assert p.tab_width() == .Some(2u32)
+    assert p.end_of_line() == .Some(.Lf)
+    assert p.charset() == .Some(.Utf8)
+    assert p.max_line_length() == .Some(.Columns { count: 80u32 })
+    assert p.trim_trailing_whitespace() == .Some(true)
+}
+
+test "resolver_invalid_child_value_clears_inherited_standard_prop" {
+    let r: EditorConfigResolver = EditorConfigResolver.new()
+    r.add_config("", "root = true\n[*]\nindent_size = 4\nend_of_line = lf\n")?
+    r.add_config("sub", "[*]\nindent_size = not_a_number\nend_of_line = bogus\n")?
+    let p: StandardProps = r.resolve_standard("sub/file.txt")?
+    assert p.indent_size().is_none()
+    assert p.end_of_line().is_none()
+}
+
+test "writer_resolved_props_with_unset_and_mutators" {
+    let rp: ResolvedProperties = ResolvedProperties.new()
+    rp.standard.set_indent_style(.Space)
+    rp.standard.set_indent_size(.Spaces { width: 2u32 })
+    rp.standard.unset_max_line_length()
+    rp.standard.set_charset(.Utf8)
+    rp.standard.set_end_of_line(.Lf)
+    rp.standard.set_trim_trailing_whitespace(true)
+    rp.standard.set_insert_final_newline(true)
+    rp.apply_fallbacks()
+    assert rp.standard.tab_width_state().value() == .Some(2u32)
+
+    rp.apply_pair("spelling_language", "pt-BR")
+    rp.apply_pair("VendorKey", "KeepCase")
+    rp.apply_pair("DroppedKey", "unset")
+
+    let w: EditorConfigWriter = EditorConfigWriter.new()
+    w.root(true)
+    w.section("*.blood")
+    w.resolved_props(rp, true)
+    let out: str = w.finish()
+    assert out.contains("max_line_length = unset")
+    assert out.contains("spelling_language = pt-BR")
+    assert out.contains("VendorKey = KeepCase")
+    assert out.contains("DroppedKey = unset")
+
+    // Must parse cleanly under ec4rs strict mode
+    let parsed: EcDocument = parse_with(out, ParseOptions.ec4rs())?
+    assert parsed.is_root
+    assert parsed.sections.len() == 1u64
+}

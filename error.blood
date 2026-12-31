@@ -1,0 +1,408 @@
+/// Core spans, error taxonomy (`EcError`), parse options (`ParseOptions`),
+/// and zero-allocation ASCII/UTF-8 byte helpers for `editorconfig`.
+///
+/// All error, span, and option types are `@derive(Copy, Eq, Show)` so streaming
+/// iterators, glob matching, and single-config / multi-layer property resolution
+/// run with 0 heap allocations (`@budget(max_heap_allocs: 0)`).
+namespace editorconfig
+
+/// EditorConfig specification maximum key length in bytes (50 chars).
+pub const SPEC_MAX_KEY_LEN: u64 = 50u64
+
+/// EditorConfig specification maximum value length in bytes (255 chars).
+pub const SPEC_MAX_VALUE_LEN: u64 = 255u64
+
+/// EditorConfig specification maximum section header length in bytes (4096 chars).
+pub const SPEC_MAX_SECTION_LEN: u64 = 4096u64
+
+/// Default step budget for glob matching (anti-ReDoS hard bound).
+pub const DEFAULT_MAX_GLOB_STEPS: u64 = 65536u64
+
+/// Maximum nesting depth for brace alternations in globs.
+pub const MAX_GLOB_BRACE_DEPTH: u64 = 16u64
+
+/// Compact byte range `[start, end)` within a source buffer (16 bytes).
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub start: u64
+    pub end: u64
+}
+
+/// Construct a new [[Range]].
+@inline(always)
+pub fn Range.new(start: u64, end: u64) -> Range {
+    Range { start: start, end: end }
+}
+
+/// Construct an empty [[Range]] at `offset`.
+@inline(always)
+pub fn Range.empty(offset: u64) -> Range {
+    Range { start: offset, end: offset }
+}
+
+/// Byte length of the range.
+@inline(always)
+pub fn Range.len(r: Range) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0u64 }
+}
+
+/// Return `true` when the range is empty.
+@inline(always)
+pub fn Range.is_empty(r: Range) -> bool {
+    r.end <= r.start
+}
+
+/// Borrow the byte slice covered by `r` inside `data`.
+@inline(always)
+pub fn Range.slice(r: Range, data: [u8]) -> [u8] from { data } {
+    let n: u64 = data.len()
+    let a: u64 = if r.start <= n { r.start } else { n }
+    let b: u64 = if r.end <= n { r.end } else { n }
+    if b <= a { data[a..a] } else { data[a..b] }
+}
+
+/// Byte span `[start, end)` with 1-based line number (24 bytes).
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+    pub line: u64
+}
+
+/// Construct a new [[Span]].
+@inline(always)
+pub fn Span.new(start: u64, end: u64, line: u64) -> Span {
+    Span { start: start, end: end, line: line }
+}
+
+/// Byte length of the span.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end > s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Borrow the byte slice covered by `s` inside `data`.
+@inline(always)
+pub fn Span.slice(s: Span, data: [u8]) -> [u8] from { data } {
+    let n: u64 = data.len()
+    let a: u64 = if s.start <= n { s.start } else { n }
+    let b: u64 = if s.end <= n { s.end } else { n }
+    if b <= a { data[a..a] } else { data[a..b] }
+}
+
+/// Recoverable errors produced by EditorConfig parsing, glob checking, or formatting.
+@derive(Copy, Eq, Show)
+pub enum EcError {
+    /// Input contained invalid UTF-8 at byte `offset`.
+    InvalidUtf8 { pub offset: u64 }
+    /// Malformed line encountered in strict parsing mode.
+    InvalidLine { pub line: u64, pub offset: u64 }
+    /// Empty section header `[]` encountered in strict parsing mode.
+    EmptySection { pub line: u64, pub offset: u64 }
+    /// Key exceeded configured `max_key_len` in strict parsing mode.
+    KeyTooLong { pub line: u64, pub len: u64, pub limit: u64 }
+    /// Value exceeded configured `max_value_len` in strict parsing mode.
+    ValueTooLong { pub line: u64, pub len: u64, pub limit: u64 }
+    /// Section header exceeded configured `max_section_len` in strict parsing mode.
+    SectionTooLong { pub line: u64, pub len: u64, pub limit: u64 }
+    /// Glob evaluation exceeded anti-ReDoS `max_steps` budget.
+    GlobComplexityLimit { pub max_steps: u64 }
+    /// Glob brace alternation exceeded `MAX_GLOB_BRACE_DEPTH`.
+    GlobNestingTooDeep { pub max_depth: u64 }
+    /// Caller-supplied fixed buffer was too small for zero-allocation indexing or writing.
+    BufferTooSmall { pub needed: u64, pub capacity: u64 }
+}
+
+/// Configuration knobs for `.editorconfig` line and document parsing.
+///
+/// Use:
+/// - `ParseOptions.spec()` for EditorConfig File Format Specification v0.16+ defaults
+///   (lenient invalid-line skipping, 50/255/4096 spec caps, empty values allowed).
+/// - `ParseOptions.ec4rs()` for strict 1:1 parity with `ec4rs 1.2.0` defaults
+///   (errors on invalid lines and empty values, no length caps, trailing comments after `]`).
+/// - `ParseOptions.unlimited()` for lenient spec parsing without key/value length limits.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Maximum allowed key length in bytes (`0` disables the limit).
+    pub max_key_len: u64
+    /// Maximum allowed value length in bytes (`0` disables the limit).
+    pub max_value_len: u64
+    /// Maximum allowed section header length in bytes (`0` disables the limit).
+    pub max_section_len: u64
+    /// When `true`, malformed lines are skipped instead of failing with `EcError.InvalidLine`.
+    pub ignore_invalid_lines: bool
+    /// When `true`, lines exceeding `max_*_len` are ignored instead of failing (spec fallback).
+    pub ignore_oversized: bool
+    /// When `true`, `key =` with an empty value is accepted (EditorConfig 0.17+ / spec).
+    /// When `false`, empty values fail or are ignored (matching `ec4rs 1.2.0` default).
+    pub allow_empty_values: bool
+    /// When `true`, `#` / `;` comments trailing a closing `]` on section headers are stripped.
+    pub section_trailing_comments: bool
+    /// When `true`, a leading UTF-8 BOM (`0xEF 0xBB 0xBF`) on line 1 is stripped.
+    pub strip_bom: bool
+}
+
+/// EditorConfig Specification v0.16+ default options (lenient, spec 50/255/4096 caps with skip fallback).
+@inline
+pub fn ParseOptions.spec() -> ParseOptions {
+    ParseOptions {
+        max_key_len: SPEC_MAX_KEY_LEN,
+        max_value_len: SPEC_MAX_VALUE_LEN,
+        max_section_len: SPEC_MAX_SECTION_LEN,
+        ignore_invalid_lines: true,
+        ignore_oversized: true,
+        allow_empty_values: true,
+        section_trailing_comments: true,
+        strip_bom: true,
+    }
+}
+
+/// Exact `ec4rs 1.2.0` default parser preset (strict invalid lines, empty values rejected, no length caps).
+@inline
+pub fn ParseOptions.ec4rs() -> ParseOptions {
+    ParseOptions {
+        max_key_len: 0u64,
+        max_value_len: 0u64,
+        max_section_len: 0u64,
+        ignore_invalid_lines: false,
+        ignore_oversized: false,
+        allow_empty_values: false,
+        section_trailing_comments: true,
+        strip_bom: true,
+    }
+}
+
+/// Lenient preset with no key/value/section length caps and empty values enabled.
+@inline
+pub fn ParseOptions.unlimited() -> ParseOptions {
+    ParseOptions {
+        max_key_len: 0u64,
+        max_value_len: 0u64,
+        max_section_len: 0u64,
+        ignore_invalid_lines: true,
+        ignore_oversized: true,
+        allow_empty_values: true,
+        section_trailing_comments: true,
+        strip_bom: true,
+    }
+}
+
+/// Strict spec preset: enforces 50/255/4096 limits and fails on invalid lines.
+@inline
+pub fn ParseOptions.strict() -> ParseOptions {
+    ParseOptions {
+        max_key_len: SPEC_MAX_KEY_LEN,
+        max_value_len: SPEC_MAX_VALUE_LEN,
+        max_section_len: SPEC_MAX_SECTION_LEN,
+        ignore_invalid_lines: false,
+        ignore_oversized: false,
+        allow_empty_values: false,
+        section_trailing_comments: true,
+        strip_bom: true,
+    }
+}
+
+/// Default parse options (`ParseOptions.spec()`).
+@inline
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions.spec()
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation ASCII / UTF-8 / integer helpers shared across modules
+// ---------------------------------------------------------------------------
+
+/// Return `true` if `b` is ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`, `'\x0B'`, `'\x0C'`).
+@inline(always)
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x0Au8 || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+/// Lowercase a single ASCII byte (`'A'..'Z'` -> `'a'..'z'`).
+@inline(always)
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive equality between two byte slices.
+@inline
+pub fn eq_ignore_ascii_case(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation byte-for-byte equality between two byte slices.
+@inline
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Trim ASCII whitespace on both ends of `data[start..end)` returning a [[Range]].
+@inline
+pub fn trim_range(data: [u8], start: u64, end: u64) -> Range {
+    let a: u64 = start
+    let b: u64 = end
+    while a < b && is_ascii_ws(data[a]) {
+        a += 1u64
+    }
+    while b > a && is_ascii_ws(data[b - 1u64]) {
+        b -= 1u64
+    }
+    Range { start: a, end: b }
+}
+
+/// Parse a non-negative ASCII decimal `u32` (returns `.None` on empty, non-digit, or overflow).
+@inline
+pub fn parse_ascii_u32(bytes: [u8]) -> Option<u32> {
+    let n: u64 = bytes.len()
+    if n == 0u64 || n > 10u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 0x30u8).to_u64()
+        if acc > 0xFFFF_FFFFu64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+/// Parse a signed ASCII decimal `i64` (optional leading `'-'`, 1+ ASCII digits).
+/// Returns `.None` on invalid syntax or overflow.
+@inline
+pub fn parse_ascii_i64(bytes: [u8]) -> Option<i64> {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return .None
+    }
+    let neg: bool = false
+    let i: u64 = 0u64
+    if bytes[0u64] == 0x2Du8 {
+        neg = true
+        i = 1u64
+        if i >= n {
+            return .None
+        }
+    }
+    let acc: u64 = 0u64
+    let limit: u64 = if neg { 0x8000_0000_0000_0000u64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 }
+    while i < n {
+        let b: u8 = bytes[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        let d: u64 = (b - 0x30u8).to_u64()
+        if acc > (limit - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    if neg {
+        if acc == 0x8000_0000_0000_0000u64 {
+            .Some(-9223372036854775807i64 - 1i64)
+        } else {
+            .Some(-(acc.to_i64()))
+        }
+    } else {
+        .Some(acc.to_i64())
+    }
+}
+
+/// Decode one UTF-8 scalar value starting at `data[pos]` (bounded by `end`).
+/// Returns `(codepoint, byte_len)`. Invalid bytes decode as `0xFFFD` with length `1`.
+@inline
+pub fn decode_utf8_at(data: [u8], pos: u64, end: u64) -> (u32, u64) {
+    if pos >= end {
+        return (0u32, 0u64)
+    }
+    let b0: u8 = data[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < end {
+        let b1: u8 = data[pos + 1u64]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            if cp >= 0x80u32 {
+                return (cp, 2u64)
+            }
+        }
+    } else if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < end {
+        let b1: u8 = data[pos + 1u64]
+        let b2: u8 = data[pos + 2u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                | (b2 & 0x3Fu8).to_u32()
+            if cp >= 0x800u32 && (cp < 0xD800u32 || cp > 0xDFFFu32) {
+                return (cp, 3u64)
+            }
+        }
+    } else if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < end {
+        let b1: u8 = data[pos + 1u64]
+        let b2: u8 = data[pos + 2u64]
+        let b3: u8 = data[pos + 3u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                return (cp, 4u64)
+            }
+        }
+    }
+    (0xFFFDu32, 1u64)
+}
+
+/// Convert a byte slice to an ASCII-lowercased `str` (UTF-8 bytes outside A-Z preserved).
+pub fn to_ascii_lowercase_str(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    let n: u64 = bytes.len()
+    while i < n {
+        out.push_byte(ascii_lower(bytes[i]))
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Convert a byte slice to an owned `str` (lossy UTF-8 fallback if non-UTF-8).
+pub fn bytes_to_str_lossy(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    out.into_str_lossy()
+}

@@ -1,0 +1,225 @@
+/// Comprehensive unit tests for `.editorconfig` line, section, and document parsing
+/// (`EcLineIter`, `EcSectionIter`, `EcPairIter`, `EcDocument`, `ParseOptions`).
+namespace editorconfig
+
+test "parser_bom_and_preamble_root" {
+    // UTF-8 BOM + mixed case Root = True
+    let bom_doc: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_doc.push_byte(0xEFu8)
+    bom_doc.push_byte(0xBBu8)
+    bom_doc.push_byte(0xBFu8)
+    bom_doc.push_str("# top comment\n; semicolon comment\n  Root = TRUE  \n[*]\nindent_style = space\n")
+    let doc: EcDocument = parse_bytes(bom_doc.view_of())?
+    assert doc.is_root
+    assert doc.has_root_directive
+    assert doc.sections.len() == 1u64
+
+    // Multiple root lines: last valid boolean wins (matching ec4rs)
+    let doc2: EcDocument = parse("root = true\nroot = false\n")?
+    assert !doc2.is_root
+    assert doc2.has_root_directive
+
+    // Unknown preamble key ignored, root = true after it still applies
+    let doc3: EcDocument = parse("foo = bar\nroot = true\n")?
+    assert doc3.is_root
+    assert doc3.preamble.len() == 2u64
+
+    // Empty file -> not root, 0 sections
+    let doc4: EcDocument = parse("")?
+    assert !doc4.is_root
+    assert !doc4.has_root_directive
+    assert doc4.sections.is_empty()
+}
+
+test "parser_comments_and_inline_hashes" {
+    // `#` and `;` are ONLY comments at start of line (after optional whitespace), NEVER inside values
+    let src: str = "  # leading hash comment\n\t; leading semi comment\n[*]\nkey1 = val # not a comment\nkey2 = val ; also not a comment\nkey3 = a=b=c\nkey4 = [brackets]\n"
+    let doc: EcDocument = parse(src)?
+    assert doc.sections.len() == 1u64
+    let sec: EcSection = doc.sections.get(0u64)?
+    assert sec.pairs.len() == 4u64
+    assert sec.pairs.get(0u64)?.value == "val # not a comment"
+    assert sec.pairs.get(1u64)?.value == "val ; also not a comment"
+    assert sec.pairs.get(2u64)?.value == "a=b=c"
+    assert sec.pairs.get(3u64)?.value == "[brackets]"
+}
+
+test "parser_section_headers_brackets_escapes_and_trailing_comments" {
+    let src: str = "[[foo]]\nk1 = v1\n[a[b]c]\nk2 = v2\n[a\\]b]\nk3 = v3\n[][]]\nk4 = v4\n[ foo ]\nk5 = v5\n[a=b]\nk6 = v6\n[#foo]\nk7 = v7\n[/*] # trailing comment\nk8 = v8\n[*.rs] ; semi trailing comment\nk9 = v9\n"
+    let doc: EcDocument = parse(src)?
+    assert doc.sections.len() == 9u64
+    assert doc.sections.get(0u64)?.pattern == "[foo]"
+    assert doc.sections.get(1u64)?.pattern == "a[b]c"
+    assert doc.sections.get(2u64)?.pattern == "a\\]b"
+    assert doc.sections.get(3u64)?.pattern == "][]"
+    assert doc.sections.get(4u64)?.pattern == " foo "
+    assert doc.sections.get(5u64)?.pattern == "a=b"
+    assert doc.sections.get(6u64)?.pattern == "#foo"
+    assert doc.sections.get(7u64)?.pattern == "/*"
+    assert doc.sections.get(8u64)?.pattern == "*.rs"
+    assert doc.sections.get(8u64)?.pairs.get(0u64)?.key == "k9"
+    assert doc.sections.get(8u64)?.pairs.get(0u64)?.value == "v9"
+}
+
+test "parser_spec_limits_and_configurable_options" {
+    // 51-byte key (exceeds spec limit of 50)
+    let long_key: str = "k12345678901234567890123456789012345678901234567890"
+    assert long_key.len() == 51u64
+    let cfg: str = "[*]\n$long_key = ok\nok_key = yes\n"
+
+    // Default spec(): ignores oversized key (fallback), keeps ok_key
+    let d_spec: EcDocument = parse_with(cfg, ParseOptions.spec())?
+    assert d_spec.sections.get(0u64)?.pairs.len() == 1u64
+    assert d_spec.sections.get(0u64)?.pairs.get(0u64)?.key == "ok_key"
+
+    // Unlimited(): accepts 51-byte key
+    let d_unlim: EcDocument = parse_with(cfg, ParseOptions.unlimited())?
+    assert d_unlim.sections.get(0u64)?.pairs.len() == 2u64
+
+    // Strict(): fails with KeyTooLong
+    let got_err: bool = false
+    let _ = parse_with(cfg, ParseOptions.strict()) catch {
+        EcError.KeyTooLong { len, limit, .. } => {
+            assert len == 51u64
+            assert limit == 50u64
+            got_err = true
+            EcDocument.new(false)
+        },
+        EcError.InvalidUtf8 { .. }
+        | EcError.InvalidLine { .. }
+        | EcError.EmptySection { .. }
+        | EcError.ValueTooLong { .. }
+        | EcError.SectionTooLong { .. }
+        | EcError.GlobComplexityLimit { .. }
+        | EcError.GlobNestingTooDeep { .. }
+        | EcError.BufferTooSmall { .. } => {
+            assert false
+            EcDocument.new(false)
+        },
+    }
+    assert got_err
+
+    // 256-byte value (exceeds spec limit of 255)
+    let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+    vb.push_str("[*]\nv = ")
+    for _ in 0u64..256u64 {
+        vb.push_byte(0x78u8)
+    }
+    vb.push_byte(0x0Au8)
+    let v_err: bool = false
+    let _ = parse_bytes_with(vb.view_of(), ParseOptions.strict()) catch {
+        EcError.ValueTooLong { len, limit, .. } => {
+            assert len == 256u64
+            assert limit == 255u64
+            v_err = true
+            EcDocument.new(false)
+        },
+        EcError.InvalidUtf8 { .. }
+        | EcError.InvalidLine { .. }
+        | EcError.EmptySection { .. }
+        | EcError.KeyTooLong { .. }
+        | EcError.SectionTooLong { .. }
+        | EcError.GlobComplexityLimit { .. }
+        | EcError.GlobNestingTooDeep { .. }
+        | EcError.BufferTooSmall { .. } => {
+            assert false
+            EcDocument.new(false)
+        },
+    }
+    assert v_err
+}
+
+test "parser_ec4rs_strict_invalid_lines_and_empty_values" {
+    // Under ec4rs() preset: invalid lines and empty values fail
+    let bad_lines: Vec<str> = [
+        "[]",
+        "[close",
+        "open]",
+        "][",
+        "nonproperty",
+        "=",
+        "  = nokey",
+        "noval = ",
+    ]
+    let i: u64 = 0u64
+    while i < bad_lines.len() {
+        let failed: bool = false
+        let line_s: str = bad_lines.get(i)?
+        let _ = parse_with(line_s, ParseOptions.ec4rs()) catch {
+            EcError.InvalidLine { .. } | EcError.EmptySection { .. } => {
+                failed = true
+                EcDocument.new(false)
+            },
+            EcError.InvalidUtf8 { .. }
+            | EcError.KeyTooLong { .. }
+            | EcError.ValueTooLong { .. }
+            | EcError.SectionTooLong { .. }
+            | EcError.GlobComplexityLimit { .. }
+            | EcError.GlobNestingTooDeep { .. }
+            | EcError.BufferTooSmall { .. } => {
+                assert false
+                EcDocument.new(false)
+            },
+        }
+        assert failed
+        i += 1u64
+    }
+
+    // Under spec() preset: empty value `foo =` IS accepted (EditorConfig 0.17+)
+    let d: EcDocument = parse_with("[*]\nfoo =\nbar = baz\n", ParseOptions.spec())?
+    assert d.sections.get(0u64)?.pairs.len() == 2u64
+    assert d.sections.get(0u64)?.pairs.get(0u64)?.value == ""
+    assert d.sections.get(0u64)?.pairs.get(1u64)?.value == "baz"
+}
+
+test "parser_streaming_iterators_match_dom" {
+    let cfg: str = "root = true\r\n\r\n# header\r\n[*.rs]\r\nindent_style = space\r\nindent_size = 4\r\n[Makefile]\r\nindent_style = tab\r\n"
+    let sit: EcSectionIter = EcSectionIter.new(cfg)?
+    assert sit.is_root
+
+    let .Some(s0) = sit.next(cfg)? else { assert false; return }
+    assert bytes_eq(s0.header.slice(cfg), "*.rs")
+    assert s0.header_line == 4u64
+    assert s0.index == 0u64
+    let p0: EcPairIter = s0.pairs(ParseOptions.spec())
+    let .Some(pr0) = p0.next(cfg)? else { assert false; return }
+    assert bytes_eq(pr0.key.slice(cfg), "indent_style")
+    assert bytes_eq(pr0.value.slice(cfg), "space")
+    assert pr0.line == 5u64
+    let .Some(pr1) = p0.next(cfg)? else { assert false; return }
+    assert bytes_eq(pr1.key.slice(cfg), "indent_size")
+    assert bytes_eq(pr1.value.slice(cfg), "4")
+    assert p0.next(cfg)?.is_none()
+
+    let .Some(s1) = sit.next(cfg)? else { assert false; return }
+    assert bytes_eq(s1.header.slice(cfg), "Makefile")
+    assert s1.index == 1u64
+    let p1: EcPairIter = s1.pairs(ParseOptions.spec())
+    let .Some(pr2) = p1.next(cfg)? else { assert false; return }
+    assert bytes_eq(pr2.value.slice(cfg), "tab")
+    assert p1.next(cfg)?.is_none()
+    assert sit.next(cfg)?.is_none()
+}
+
+test "parser_crlf_empty_sections_and_no_trailing_newline" {
+    let cfg: str = "[foo]\n[bar]\r\n[baz]\nk = v"
+    let doc: EcDocument = parse(cfg)?
+    assert doc.sections.len() == 3u64
+    assert doc.sections.get(0u64)?.pairs.is_empty()
+    assert doc.sections.get(1u64)?.pairs.is_empty()
+    assert doc.sections.get(2u64)?.pairs.len() == 1u64
+    assert doc.sections.get(2u64)?.pairs.get(0u64)?.key == "k"
+    assert doc.sections.get(2u64)?.pairs.get(0u64)?.value == "v"
+}
+
+test "parser_duplicate_keys_whitespace_and_fast_root_check" {
+    let cfg: str = "  root   =   True \n[*]\n  indent_size   =   2  \nindent_size = 4\nCustom_Key = hello   world\n"
+    assert is_root_config(cfg, ParseOptions.spec())?
+    let doc: EcDocument = parse(cfg)?
+    assert doc.sections.get(0u64)?.pairs.len() == 3u64
+    assert doc.sections.get(0u64)?.pairs.get(2u64)?.key == "Custom_Key"
+    assert doc.sections.get(0u64)?.pairs.get(2u64)?.value == "hello   world"
+    let p: StandardProps = resolve_in_single_config(cfg, "a.rs")?
+    assert p.indent_size() == .Some(.Spaces { width: 4u32 })
+    assert p.tab_width() == .Some(4u32)
+}

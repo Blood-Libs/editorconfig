@@ -1,0 +1,864 @@
+/// Standard EditorConfig v0.16+ properties, `unset` semantics, official fallback
+/// resolution (`apply_fallbacks`), zero-allocation `StandardProps` (24 bytes, `Copy`),
+/// and full owned `ResolvedProperties` supporting `spelling_language` and arbitrary
+/// case-preserving custom properties.
+namespace editorconfig
+
+// ---------------------------------------------------------------------------
+// Typed standard EditorConfig property enums (all `@derive(Copy, Eq, Show)`)
+// ---------------------------------------------------------------------------
+
+/// The `indent_style` property (`tab` | `space`).
+@derive(Copy, Eq, Show)
+pub enum IndentStyle {
+    Tab
+    Space
+}
+
+/// Canonical lowercase keyword for [[IndentStyle]].
+@inline
+pub fn IndentStyle.as_str(v: IndentStyle) -> str {
+    match v {
+        .Tab => "tab",
+        .Space => "space",
+    }
+}
+
+/// The `indent_size` property (`u32` | `tab`).
+@derive(Copy, Eq, Show)
+pub enum IndentSize {
+    Spaces { pub width: u32 }
+    Tab
+}
+
+/// The `end_of_line` property (`lf` | `cr` | `crlf`).
+@derive(Copy, Eq, Show)
+pub enum EndOfLine {
+    Lf
+    Cr
+    CrLf
+}
+
+/// Canonical lowercase keyword for [[EndOfLine]].
+@inline
+pub fn EndOfLine.as_str(v: EndOfLine) -> str {
+    match v {
+        .Lf => "lf",
+        .Cr => "cr",
+        .CrLf => "crlf",
+    }
+}
+
+/// The `charset` property (`latin1` | `utf-8` | `utf-8-bom` | `utf-16be` | `utf-16le`).
+@derive(Copy, Eq, Show)
+pub enum Charset {
+    Latin1
+    Utf8
+    Utf8Bom
+    Utf16Be
+    Utf16Le
+}
+
+/// Canonical lowercase keyword for [[Charset]].
+@inline
+pub fn Charset.as_str(v: Charset) -> str {
+    match v {
+        .Latin1 => "latin1",
+        .Utf8 => "utf-8",
+        .Utf8Bom => "utf-8-bom",
+        .Utf16Be => "utf-16be",
+        .Utf16Le => "utf-16le",
+    }
+}
+
+/// The `max_line_length` property (`u32` | `off`).
+@derive(Copy, Eq, Show)
+pub enum MaxLineLength {
+    Columns { pub count: u32 }
+    Off
+}
+
+/// Tri-state resolution state for a property value (distinguishes absent vs explicit `unset`).
+@derive(Copy, Eq, Show)
+pub enum PropState<T> {
+    Absent
+    Unset
+    Set { pub value: T }
+}
+
+/// Return `.Some(value)` if `PropState.Set`, else `.None`.
+@inline
+pub fn PropState.value<T>(move s: PropState<T>) -> Option<T> {
+    match s {
+        .Set { value } => .Some(move value),
+        _ => .None,
+    }
+}
+
+/// Return `true` if explicitly set to `unset`.
+@inline
+pub fn PropState.is_unset<T>(s: PropState<T>) -> bool {
+    match s {
+        .Unset => true,
+        _ => false,
+    }
+}
+
+/// Return `true` if never assigned in any matching section.
+@inline
+pub fn PropState.is_absent<T>(s: PropState<T>) -> bool {
+    match s {
+        .Absent => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standard key classification & value parsers (all 0 heap allocations)
+// ---------------------------------------------------------------------------
+
+/// Classification of EditorConfig standard property keys.
+@derive(Copy, Eq, Show)
+pub enum StandardKey {
+    IndentStyle
+    IndentSize
+    TabWidth
+    EndOfLine
+    Charset
+    TrimTrailingWhitespace
+    InsertFinalNewline
+    MaxLineLength
+    SpellingLanguage
+    Custom
+}
+
+/// Classify a property key slice case-insensitively with 0 heap allocations.
+pub fn classify_key(key: [u8]) -> StandardKey {
+    let n: u64 = key.len()
+    if n == 7u64 {
+        if eq_ignore_ascii_case(key, "charset") {
+            return .Charset
+        }
+    } else if n == 9u64 {
+        if eq_ignore_ascii_case(key, "tab_width") {
+            return .TabWidth
+        }
+    } else if n == 11u64 {
+        if eq_ignore_ascii_case(key, "indent_size") {
+            return .IndentSize
+        }
+        if eq_ignore_ascii_case(key, "end_of_line") {
+            return .EndOfLine
+        }
+    } else if n == 12u64 {
+        if eq_ignore_ascii_case(key, "indent_style") {
+            return .IndentStyle
+        }
+    } else if n == 15u64 {
+        if eq_ignore_ascii_case(key, "max_line_length") {
+            return .MaxLineLength
+        }
+    } else if n == 17u64 {
+        if eq_ignore_ascii_case(key, "spelling_language") {
+            return .SpellingLanguage
+        }
+    } else if n == 20u64 {
+        if eq_ignore_ascii_case(key, "insert_final_newline") {
+            return .InsertFinalNewline
+        }
+    } else if n == 24u64 {
+        if eq_ignore_ascii_case(key, "trim_trailing_whitespace") {
+            return .TrimTrailingWhitespace
+        }
+    }
+    .Custom
+}
+
+/// Return `true` if `value` case-insensitively equals `"unset"`.
+@inline
+pub fn is_unset_value(value: [u8]) -> bool {
+    value.len() == 5u64 && eq_ignore_ascii_case(value, "unset")
+}
+
+/// Parse an ASCII boolean (`true` / `false`, case-insensitive).
+@inline
+pub fn parse_ec_bool(value: [u8]) -> Option<bool> {
+    if eq_ignore_ascii_case(value, "true") {
+        .Some(true)
+    } else if eq_ignore_ascii_case(value, "false") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Validate an EditorConfig `spelling_language` tag (`ll` or `ll-CC`, per EditorConfig v0.16,
+/// plus general BCP-47 hyphenated ASCII subtags).
+pub fn is_valid_spelling_language(value: [u8]) -> bool {
+    let n: u64 = value.len()
+    if n < 2u64 || n > 64u64 {
+        return false
+    }
+    if is_unset_value(value) {
+        return false
+    }
+    let seg_len: u64 = 0u64
+    let seg_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = value[i]
+        if b == 0x2Du8 {
+            if seg_len == 0u64 || seg_len > 8u64 {
+                return false
+            }
+            if seg_idx == 0u64 && (seg_len < 2u64 || seg_len > 3u64) {
+                return false
+            }
+            seg_len = 0u64
+            seg_idx += 1u64
+        } else {
+            let is_alpha: bool = (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+            let is_digit: bool = b >= 0x30u8 && b <= 0x39u8
+            if seg_idx == 0u64 {
+                if !is_alpha {
+                    return false
+                }
+            } else if !is_alpha && !is_digit {
+                return false
+            }
+            seg_len += 1u64
+        }
+        i += 1u64
+    }
+    if seg_len == 0u64 || seg_len > 8u64 {
+        return false
+    }
+    if seg_idx == 0u64 && (seg_len < 2u64 || seg_len > 3u64) {
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation compact `StandardProps` (20 bytes payload -> `@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+// Internal compact state discriminants
+priv const ST_ABSENT: u8 = 0u8
+priv const ST_UNSET: u8 = 1u8
+priv const ST_INVALID: u8 = 2u8
+
+priv const IS_TAB: u8 = 3u8
+priv const IS_SPACE: u8 = 4u8
+
+priv const SZ_TAB: u8 = 3u8
+priv const SZ_VALUE: u8 = 4u8
+
+priv const TW_VALUE: u8 = 3u8
+
+priv const EOL_LF: u8 = 3u8
+priv const EOL_CR: u8 = 4u8
+priv const EOL_CRLF: u8 = 5u8
+
+priv const CS_LATIN1: u8 = 3u8
+priv const CS_UTF8: u8 = 4u8
+priv const CS_UTF8BOM: u8 = 5u8
+priv const CS_UTF16BE: u8 = 6u8
+priv const CS_UTF16LE: u8 = 7u8
+
+priv const BOOL_FALSE: u8 = 3u8
+priv const BOOL_TRUE: u8 = 4u8
+
+priv const MLL_OFF: u8 = 3u8
+priv const MLL_VALUE: u8 = 4u8
+
+/// Compact `@derive(Copy)` container holding all 8 scalar standard EditorConfig properties
+/// (`indent_style`, `indent_size`, `tab_width`, `end_of_line`, `charset`,
+/// `trim_trailing_whitespace`, `insert_final_newline`, `max_line_length`).
+///
+/// Designed for `@budget(max_heap_allocs: 0)` resolution pipelines and embedded inside
+/// [[ResolvedProperties]].
+@derive(Copy, Eq, Show)
+pub struct StandardProps {
+    priv indent_style_st: u8
+    priv indent_size_st: u8
+    priv tab_width_st: u8
+    priv end_of_line_st: u8
+    priv charset_st: u8
+    priv trim_ws_st: u8
+    priv final_nl_st: u8
+    priv max_line_st: u8
+    priv indent_size_val: u32
+    priv tab_width_val: u32
+    priv max_line_val: u32
+}
+
+/// Construct an empty [[StandardProps]] with every property `.Absent`.
+@inline
+pub fn StandardProps.new() -> StandardProps {
+    StandardProps {
+        indent_style_st: ST_ABSENT,
+        indent_size_st: ST_ABSENT,
+        tab_width_st: ST_ABSENT,
+        end_of_line_st: ST_ABSENT,
+        charset_st: ST_ABSENT,
+        trim_ws_st: ST_ABSENT,
+        final_nl_st: ST_ABSENT,
+        max_line_st: ST_ABSENT,
+        indent_size_val: 0u32,
+        tab_width_val: 0u32,
+        max_line_val: 0u32,
+    }
+}
+
+/// Apply one raw `(key, value)` pair to `props` (0 heap allocations).
+/// Standard keys are parsed case-insensitively; `unset` explicitly clears the property;
+/// invalid values for a standard key clear any inherited parent value.
+pub fn StandardProps.apply_pair(mut p: StandardProps, key: [u8], value: [u8]) {
+    let sk: StandardKey = classify_key(key)
+    match sk {
+        .IndentStyle => {
+            if value.is_empty() || is_unset_value(value) {
+                p.indent_style_st = ST_UNSET
+            } else if eq_ignore_ascii_case(value, "tab") {
+                p.indent_style_st = IS_TAB
+            } else if eq_ignore_ascii_case(value, "space") {
+                p.indent_style_st = IS_SPACE
+            } else {
+                p.indent_style_st = ST_INVALID
+            }
+        },
+        .IndentSize => {
+            if value.is_empty() || is_unset_value(value) {
+                p.indent_size_st = ST_UNSET
+                p.indent_size_val = 0u32
+            } else if eq_ignore_ascii_case(value, "tab") {
+                p.indent_size_st = SZ_TAB
+                p.indent_size_val = 0u32
+            } else if parse_ascii_u32(value) is .Some(n) {
+                p.indent_size_st = SZ_VALUE
+                p.indent_size_val = n
+            } else {
+                p.indent_size_st = ST_INVALID
+                p.indent_size_val = 0u32
+            }
+        },
+        .TabWidth => {
+            if value.is_empty() || is_unset_value(value) {
+                p.tab_width_st = ST_UNSET
+                p.tab_width_val = 0u32
+            } else if parse_ascii_u32(value) is .Some(n) {
+                p.tab_width_st = TW_VALUE
+                p.tab_width_val = n
+            } else {
+                p.tab_width_st = ST_INVALID
+                p.tab_width_val = 0u32
+            }
+        },
+        .EndOfLine => {
+            if value.is_empty() || is_unset_value(value) {
+                p.end_of_line_st = ST_UNSET
+            } else if eq_ignore_ascii_case(value, "lf") {
+                p.end_of_line_st = EOL_LF
+            } else if eq_ignore_ascii_case(value, "crlf") {
+                p.end_of_line_st = EOL_CRLF
+            } else if eq_ignore_ascii_case(value, "cr") {
+                p.end_of_line_st = EOL_CR
+            } else {
+                p.end_of_line_st = ST_INVALID
+            }
+        },
+        .Charset => {
+            if value.is_empty() || is_unset_value(value) {
+                p.charset_st = ST_UNSET
+            } else if eq_ignore_ascii_case(value, "utf-8") {
+                p.charset_st = CS_UTF8
+            } else if eq_ignore_ascii_case(value, "utf-8-bom") {
+                p.charset_st = CS_UTF8BOM
+            } else if eq_ignore_ascii_case(value, "latin1") {
+                p.charset_st = CS_LATIN1
+            } else if eq_ignore_ascii_case(value, "utf-16be") {
+                p.charset_st = CS_UTF16BE
+            } else if eq_ignore_ascii_case(value, "utf-16le") {
+                p.charset_st = CS_UTF16LE
+            } else {
+                p.charset_st = ST_INVALID
+            }
+        },
+        .TrimTrailingWhitespace => {
+            if value.is_empty() || is_unset_value(value) {
+                p.trim_ws_st = ST_UNSET
+            } else if parse_ec_bool(value) is .Some(b) {
+                p.trim_ws_st = if b { BOOL_TRUE } else { BOOL_FALSE }
+            } else {
+                p.trim_ws_st = ST_INVALID
+            }
+        },
+        .InsertFinalNewline => {
+            if value.is_empty() || is_unset_value(value) {
+                p.final_nl_st = ST_UNSET
+            } else if parse_ec_bool(value) is .Some(b) {
+                p.final_nl_st = if b { BOOL_TRUE } else { BOOL_FALSE }
+            } else {
+                p.final_nl_st = ST_INVALID
+            }
+        },
+        .MaxLineLength => {
+            if value.is_empty() || is_unset_value(value) {
+                p.max_line_st = ST_UNSET
+                p.max_line_val = 0u32
+            } else if eq_ignore_ascii_case(value, "off") {
+                p.max_line_st = MLL_OFF
+                p.max_line_val = 0u32
+            } else if parse_ascii_u32(value) is .Some(n) {
+                p.max_line_st = MLL_VALUE
+                p.max_line_val = n
+            } else {
+                p.max_line_st = ST_INVALID
+                p.max_line_val = 0u32
+            }
+        },
+        .SpellingLanguage | .Custom => {},
+    }
+}
+
+/// Apply official EditorConfig v0.16+ fallback rules between `indent_style`, `indent_size`,
+/// and `tab_width` (0 heap allocations):
+///
+/// 1. If `indent_style == tab` and `indent_size` is absent (not explicitly `unset`):
+///    set `indent_size = tab`.
+/// 2. If `indent_size == tab` and `tab_width` is set to a numeric value:
+///    set `indent_size = tab_width`.
+/// 3. If `indent_size` is set to a numeric value and `tab_width` is absent (not explicitly `unset`):
+///    set `tab_width = indent_size`.
+pub fn StandardProps.apply_fallbacks(mut p: StandardProps) {
+    if p.indent_style_st == IS_TAB && p.indent_size_st == ST_ABSENT {
+        p.indent_size_st = SZ_TAB
+    }
+    if p.indent_size_st == SZ_TAB {
+        if p.tab_width_st == TW_VALUE {
+            p.indent_size_st = SZ_VALUE
+            p.indent_size_val = p.tab_width_val
+        }
+    } else if p.indent_size_st == SZ_VALUE {
+        if p.tab_width_st == ST_ABSENT {
+            p.tab_width_st = TW_VALUE
+            p.tab_width_val = p.indent_size_val
+        }
+    }
+}
+
+/// Overlay every non-absent property from `src` onto `dst` (0 heap allocations).
+/// Explicitly `unset` and invalid values in `src` overwrite inherited values in `dst`.
+@inline
+pub fn StandardProps.merge(mut dst: StandardProps, src: StandardProps) {
+    if src.indent_style_st != ST_ABSENT {
+        dst.indent_style_st = src.indent_style_st
+    }
+    if src.indent_size_st != ST_ABSENT {
+        dst.indent_size_st = src.indent_size_st
+        dst.indent_size_val = src.indent_size_val
+    }
+    if src.tab_width_st != ST_ABSENT {
+        dst.tab_width_st = src.tab_width_st
+        dst.tab_width_val = src.tab_width_val
+    }
+    if src.end_of_line_st != ST_ABSENT {
+        dst.end_of_line_st = src.end_of_line_st
+    }
+    if src.charset_st != ST_ABSENT {
+        dst.charset_st = src.charset_st
+    }
+    if src.trim_ws_st != ST_ABSENT {
+        dst.trim_ws_st = src.trim_ws_st
+    }
+    if src.final_nl_st != ST_ABSENT {
+        dst.final_nl_st = src.final_nl_st
+    }
+    if src.max_line_st != ST_ABSENT {
+        dst.max_line_st = src.max_line_st
+        dst.max_line_val = src.max_line_val
+    }
+}
+
+/// Apply typed mutators directly on [[StandardProps]].
+pub fn StandardProps.set_indent_style(mut p: StandardProps, v: IndentStyle) {
+    p.indent_style_st = match v { .Tab => IS_TAB, .Space => IS_SPACE }
+}
+
+pub fn StandardProps.unset_indent_style(mut p: StandardProps) {
+    p.indent_style_st = ST_UNSET
+}
+
+pub fn StandardProps.set_indent_size(mut p: StandardProps, v: IndentSize) {
+    match v {
+        .Tab => {
+            p.indent_size_st = SZ_TAB
+            p.indent_size_val = 0u32
+        },
+        .Spaces { width } => {
+            p.indent_size_st = SZ_VALUE
+            p.indent_size_val = width
+        },
+    }
+}
+
+pub fn StandardProps.unset_indent_size(mut p: StandardProps) {
+    p.indent_size_st = ST_UNSET
+    p.indent_size_val = 0u32
+}
+
+pub fn StandardProps.set_tab_width(mut p: StandardProps, width: u32) {
+    p.tab_width_st = TW_VALUE
+    p.tab_width_val = width
+}
+
+pub fn StandardProps.unset_tab_width(mut p: StandardProps) {
+    p.tab_width_st = ST_UNSET
+    p.tab_width_val = 0u32
+}
+
+pub fn StandardProps.set_end_of_line(mut p: StandardProps, v: EndOfLine) {
+    p.end_of_line_st = match v { .Lf => EOL_LF, .Cr => EOL_CR, .CrLf => EOL_CRLF }
+}
+
+pub fn StandardProps.unset_end_of_line(mut p: StandardProps) {
+    p.end_of_line_st = ST_UNSET
+}
+
+pub fn StandardProps.set_charset(mut p: StandardProps, v: Charset) {
+    p.charset_st = match v {
+        .Latin1 => CS_LATIN1,
+        .Utf8 => CS_UTF8,
+        .Utf8Bom => CS_UTF8BOM,
+        .Utf16Be => CS_UTF16BE,
+        .Utf16Le => CS_UTF16LE,
+    }
+}
+
+pub fn StandardProps.unset_charset(mut p: StandardProps) {
+    p.charset_st = ST_UNSET
+}
+
+pub fn StandardProps.set_trim_trailing_whitespace(mut p: StandardProps, v: bool) {
+    p.trim_ws_st = if v { BOOL_TRUE } else { BOOL_FALSE }
+}
+
+pub fn StandardProps.unset_trim_trailing_whitespace(mut p: StandardProps) {
+    p.trim_ws_st = ST_UNSET
+}
+
+pub fn StandardProps.set_insert_final_newline(mut p: StandardProps, v: bool) {
+    p.final_nl_st = if v { BOOL_TRUE } else { BOOL_FALSE }
+}
+
+pub fn StandardProps.unset_insert_final_newline(mut p: StandardProps) {
+    p.final_nl_st = ST_UNSET
+}
+
+pub fn StandardProps.set_max_line_length(mut p: StandardProps, v: MaxLineLength) {
+    match v {
+        .Off => {
+            p.max_line_st = MLL_OFF
+            p.max_line_val = 0u32
+        },
+        .Columns { count } => {
+            p.max_line_st = MLL_VALUE
+            p.max_line_val = count
+        },
+    }
+}
+
+pub fn StandardProps.unset_max_line_length(mut p: StandardProps) {
+    p.max_line_st = ST_UNSET
+    p.max_line_val = 0u32
+}
+
+// Typed Option accessors (return `.None` for absent, unset, or invalid)
+
+@inline
+pub fn StandardProps.indent_style(p: StandardProps) -> Option<IndentStyle> {
+    if p.indent_style_st == IS_TAB { .Some(.Tab) }
+    else if p.indent_style_st == IS_SPACE { .Some(.Space) }
+    else { .None }
+}
+
+@inline
+pub fn StandardProps.indent_style_state(p: StandardProps) -> PropState<IndentStyle> {
+    if p.indent_style_st == IS_TAB { .Set { value: .Tab } }
+    else if p.indent_style_st == IS_SPACE { .Set { value: .Space } }
+    else if p.indent_style_st == ST_UNSET { .Unset }
+    else { .Absent }
+}
+
+@inline
+pub fn StandardProps.indent_size(p: StandardProps) -> Option<IndentSize> {
+    if p.indent_size_st == SZ_TAB { .Some(.Tab) }
+    else if p.indent_size_st == SZ_VALUE { .Some(.Spaces { width: p.indent_size_val }) }
+    else { .None }
+}
+
+@inline
+pub fn StandardProps.indent_size_state(p: StandardProps) -> PropState<IndentSize> {
+    if p.indent_size_st == SZ_TAB { .Set { value: .Tab } }
+    else if p.indent_size_st == SZ_VALUE { .Set { value: .Spaces { width: p.indent_size_val } } }
+    else if p.indent_size_st == ST_UNSET { .Unset }
+    else { .Absent }
+}
+
+@inline
+pub fn StandardProps.tab_width(p: StandardProps) -> Option<u32> {
+    if p.tab_width_st == TW_VALUE { .Some(p.tab_width_val) } else { .None }
+}
+
+@inline
+pub fn StandardProps.tab_width_state(p: StandardProps) -> PropState<u32> {
+    if p.tab_width_st == TW_VALUE { .Set { value: p.tab_width_val } }
+    else if p.tab_width_st == ST_UNSET { .Unset }
+    else { .Absent }
+}
+
+@inline
+pub fn StandardProps.end_of_line(p: StandardProps) -> Option<EndOfLine> {
+    if p.end_of_line_st == EOL_LF { .Some(.Lf) }
+    else if p.end_of_line_st == EOL_CR { .Some(.Cr) }
+    else if p.end_of_line_st == EOL_CRLF { .Some(.CrLf) }
+    else { .None }
+}
+
+@inline
+pub fn StandardProps.end_of_line_state(p: StandardProps) -> PropState<EndOfLine> {
+    if p.end_of_line_st == EOL_LF { .Set { value: .Lf } }
+    else if p.end_of_line_st == EOL_CR { .Set { value: .Cr } }
+    else if p.end_of_line_st == EOL_CRLF { .Set { value: .CrLf } }
+    else if p.end_of_line_st == ST_UNSET { .Unset }
+    else { .Absent }
+}
+
+@inline
+pub fn StandardProps.charset(p: StandardProps) -> Option<Charset> {
+    if p.charset_st == CS_LATIN1 { .Some(.Latin1) }
+    else if p.charset_st == CS_UTF8 { .Some(.Utf8) }
+    else if p.charset_st == CS_UTF8BOM { .Some(.Utf8Bom) }
+    else if p.charset_st == CS_UTF16BE { .Some(.Utf16Be) }
+    else if p.charset_st == CS_UTF16LE { .Some(.Utf16Le) }
+    else { .None }
+}
+
+@inline
+pub fn StandardProps.charset_state(p: StandardProps) -> PropState<Charset> {
+    if p.charset_st == CS_LATIN1 { .Set { value: .Latin1 } }
+    else if p.charset_st == CS_UTF8 { .Set { value: .Utf8 } }
+    else if p.charset_st == CS_UTF8BOM { .Set { value: .Utf8Bom } }
+    else if p.charset_st == CS_UTF16BE { .Set { value: .Utf16Be } }
+    else if p.charset_st == CS_UTF16LE { .Set { value: .Utf16Le } }
+    else if p.charset_st == ST_UNSET { .Unset }
+    else { .Absent }
+}
+
+@inline
+pub fn StandardProps.trim_trailing_whitespace(p: StandardProps) -> Option<bool> {
+    if p.trim_ws_st == BOOL_TRUE { .Some(true) }
+    else if p.trim_ws_st == BOOL_FALSE { .Some(false) }
+    else { .None }
+}
+
+@inline
+pub fn StandardProps.trim_trailing_whitespace_state(p: StandardProps) -> PropState<bool> {
+    if p.trim_ws_st == BOOL_TRUE { .Set { value: true } }
+    else if p.trim_ws_st == BOOL_FALSE { .Set { value: false } }
+    else if p.trim_ws_st == ST_UNSET { .Unset }
+    else { .Absent }
+}
+
+@inline
+pub fn StandardProps.insert_final_newline(p: StandardProps) -> Option<bool> {
+    if p.final_nl_st == BOOL_TRUE { .Some(true) }
+    else if p.final_nl_st == BOOL_FALSE { .Some(false) }
+    else { .None }
+}
+
+@inline
+pub fn StandardProps.insert_final_newline_state(p: StandardProps) -> PropState<bool> {
+    if p.final_nl_st == BOOL_TRUE { .Set { value: true } }
+    else if p.final_nl_st == BOOL_FALSE { .Set { value: false } }
+    else if p.final_nl_st == ST_UNSET { .Unset }
+    else { .Absent }
+}
+
+@inline
+pub fn StandardProps.max_line_length(p: StandardProps) -> Option<MaxLineLength> {
+    if p.max_line_st == MLL_OFF { .Some(.Off) }
+    else if p.max_line_st == MLL_VALUE { .Some(.Columns { count: p.max_line_val }) }
+    else { .None }
+}
+
+@inline
+pub fn StandardProps.max_line_length_state(p: StandardProps) -> PropState<MaxLineLength> {
+    if p.max_line_st == MLL_OFF { .Set { value: .Off } }
+    else if p.max_line_st == MLL_VALUE { .Set { value: .Columns { count: p.max_line_val } } }
+    else if p.max_line_st == ST_UNSET { .Unset }
+    else { .Absent }
+}
+
+// ---------------------------------------------------------------------------
+// Full owned `ResolvedProperties` (standard + `spelling_language` + custom)
+// ---------------------------------------------------------------------------
+
+/// An arbitrary non-standard EditorConfig property preserving original key & value casing.
+@derive(Eq, Show)
+pub struct CustomProperty {
+    /// Original key casing as written in the `.editorconfig` file.
+    pub key: str
+    /// Original value casing (`""` when explicitly `unset`).
+    pub value: str
+    /// Whether this custom property was explicitly set to `unset`.
+    pub is_unset: bool
+}
+
+/// Complete resolved EditorConfig properties for a target file:
+/// all 8 scalar standard properties (`standard`), `spelling_language`, and arbitrary
+/// custom properties (case-preserved on storage, case-insensitive on lookup).
+@derive(Eq, Show)
+pub struct ResolvedProperties {
+    pub standard: StandardProps
+    pub spelling_language: Option<str>
+    pub spelling_language_unset: bool
+    pub custom: Vec<CustomProperty>
+}
+
+/// Construct an empty [[ResolvedProperties]].
+pub fn ResolvedProperties.new() -> ResolvedProperties {
+    ResolvedProperties {
+        standard: StandardProps.new(),
+        spelling_language: .None,
+        spelling_language_unset: false,
+        custom: [],
+    }
+}
+
+/// Apply a single `(key, value)` pair to `rp`.
+pub fn ResolvedProperties.apply_pair(mut rp: ResolvedProperties, key: [u8], value: [u8]) {
+    let sk: StandardKey = classify_key(key)
+    match sk {
+        .SpellingLanguage => {
+            if value.is_empty() || is_unset_value(value) {
+                rp.spelling_language = .None
+                rp.spelling_language_unset = true
+            } else {
+                rp.spelling_language = .Some(bytes_to_str_lossy(value))
+                rp.spelling_language_unset = false
+            }
+        },
+        .Custom => {
+            let unset_now: bool = is_unset_value(value)
+            let new_key: str = bytes_to_str_lossy(key)
+            let new_val: str = if unset_now { "" } else { bytes_to_str_lossy(value) }
+            // Update existing entry (case-insensitive key match) or append
+            let n: u64 = rp.custom.len()
+            let i: u64 = 0u64
+            while i < n {
+                if rp.custom.get_view(i) is .Some(existing) {
+                    if eq_ignore_ascii_case(existing.key, key) {
+                        rp.custom[i] = CustomProperty {
+                            key: move new_key,
+                            value: move new_val,
+                            is_unset: unset_now,
+                        }
+                        return
+                    }
+                }
+                i += 1u64
+            }
+            rp.custom.push(CustomProperty {
+                key: move new_key,
+                value: move new_val,
+                is_unset: unset_now,
+            })
+        },
+        _ => {
+            rp.standard.apply_pair(key, value)
+        },
+    }
+}
+
+/// Apply official EditorConfig v0.16+ fallback rules (`indent_size` <-> `tab_width`).
+@inline
+pub fn ResolvedProperties.apply_fallbacks(mut rp: ResolvedProperties) {
+    rp.standard.apply_fallbacks()
+}
+
+/// Look up a custom property value by key (ASCII case-insensitive), returning `.None` if absent or `unset`.
+pub fn ResolvedProperties.get_custom(rp: ResolvedProperties, key: [u8]) -> Option<view str> from { rp } {
+    let n: u64 = rp.custom.len()
+    let i: u64 = 0u64
+    while i < n {
+        if rp.custom.get_view(i) is .Some(entry) {
+            if eq_ignore_ascii_case(entry.key, key) {
+                if entry.is_unset {
+                    return .None
+                }
+                return .Some(entry.value)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Look up the full [[CustomProperty]] record (including original key casing & `is_unset` flag).
+pub fn ResolvedProperties.get_custom_entry(rp: ResolvedProperties, key: [u8]) -> Option<view CustomProperty> from { rp } {
+    let n: u64 = rp.custom.len()
+    let i: u64 = 0u64
+    while i < n {
+        if rp.custom.get_view(i) is .Some(entry) {
+            if eq_ignore_ascii_case(entry.key, key) {
+                return .Some(entry)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// Convenience delegating accessors directly on ResolvedProperties
+
+@inline
+pub fn ResolvedProperties.indent_style(rp: ResolvedProperties) -> Option<IndentStyle> {
+    rp.standard.indent_style()
+}
+
+@inline
+pub fn ResolvedProperties.indent_size(rp: ResolvedProperties) -> Option<IndentSize> {
+    rp.standard.indent_size()
+}
+
+@inline
+pub fn ResolvedProperties.tab_width(rp: ResolvedProperties) -> Option<u32> {
+    rp.standard.tab_width()
+}
+
+@inline
+pub fn ResolvedProperties.end_of_line(rp: ResolvedProperties) -> Option<EndOfLine> {
+    rp.standard.end_of_line()
+}
+
+@inline
+pub fn ResolvedProperties.charset(rp: ResolvedProperties) -> Option<Charset> {
+    rp.standard.charset()
+}
+
+@inline
+pub fn ResolvedProperties.trim_trailing_whitespace(rp: ResolvedProperties) -> Option<bool> {
+    rp.standard.trim_trailing_whitespace()
+}
+
+@inline
+pub fn ResolvedProperties.insert_final_newline(rp: ResolvedProperties) -> Option<bool> {
+    rp.standard.insert_final_newline()
+}
+
+@inline
+pub fn ResolvedProperties.max_line_length(rp: ResolvedProperties) -> Option<MaxLineLength> {
+    rp.standard.max_line_length()
+}
