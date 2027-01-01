@@ -1,8 +1,18 @@
 # `editorconfig` — Pure Blood Zero-Alloc EditorConfig v0.16+ Parser, Glob Engine, Cascade Resolver & Writer
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/editorconfig@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/editorconfig/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/editorconfig/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/editorconfig@v0.1.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/editorconfig/](https://blood-libs.github.io/editorconfig/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Text, Unicode & Templates
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 1.114 ms | 48.966 ms | **Blood 43.94× faster** |
+| WASM32 `Oz` gz | 11.0 KiB | 39.5 KiB | -72% |
+| Native ELF / RSS | 174.0 KiB / 1928 KiB | 377.8 KiB / 2916 KiB | -54% ELF |
+| LLVM Tests | 33/33 passed (0.91s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, sans-I/O, zero-allocation **EditorConfig v0.16+** implementation in pure **Blood `v0.0.26`**,
 modeled on the EditorConfig File Format Specification, `editorconfig-core-test`, and
